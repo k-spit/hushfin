@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import io
+import os
 import threading
 import time
 from collections.abc import Iterator
@@ -11,18 +13,21 @@ from hushfin.config import load_config
 from hushfin.interfaces import AudioHealth, OrcaStatusSnapshot, PcmChunk, TurnState
 from hushfin.security.audit import AuditLogger
 from hushfin.security.redaction import HushfinRedactor
-from hushfin.turn.manager import TurnManager
+from hushfin.turn.manager import TurnManager, TurnResult, run_interactive_listen
 from hushfin.voice.stt import MockStt
 from hushfin.voice.tts import MockTts
 
 
 class _SpyAudioIO:
-    def __init__(self, *, play_delay_s: float = 0.0) -> None:
+    def __init__(self, *, play_delay_s: float = 0.0, capture_timeout_s: float = 0.05) -> None:
         self.play_delay_s = play_delay_s
+        self.capture_timeout_s = capture_timeout_s
         self.flush_calls = 0
         self.captured_buffers: list[bytearray] = []
         self._flush_event = threading.Event()
         self.playing_started = threading.Event()
+        self.capture_started = threading.Event()
+        self.capture_stopped_by_event = False
 
     def target_nodes(self) -> tuple[str | None, str | None]:
         return ("mock-in", "mock-out")
@@ -36,7 +41,10 @@ class _SpyAudioIO:
         *,
         max_seconds: float = 30.0,
     ) -> bytearray:
-        stop_event.wait(timeout=min(0.05, max_seconds))
+        self.capture_started.set()
+        self.capture_stopped_by_event = stop_event.wait(
+            timeout=min(self.capture_timeout_s, max_seconds)
+        )
         buf = bytearray(b"\x11\x22" * 400)
         self.captured_buffers.append(buf)
         return buf
@@ -116,6 +124,104 @@ def test_ptt_turn_lifecycle_and_keep_audio_false_zeroing(tmp_path: Path) -> None
     # keep_audio=False must zero and clear the captured bytearray before returning.
     assert len(audio.captured_buffers[0]) == 0
     assert (tmp_path / "audit" / "events.jsonl").exists()
+
+
+def test_emergency_stop_during_listening_stops_external_event_and_never_speaks() -> None:
+    # B-3: emergency_stop() during LISTENING must signal external event and never speak.
+    audio = _SpyAudioIO(capture_timeout_s=5.0)
+    stt = MockStt(("Hello after stop",))
+    tts = MockTts(chunks_per_utterance=4)
+    orca = _SpyOrcaReadOnly()
+
+    manager = TurnManager(audio=audio, stt=stt, tts=tts, orca_read=orca)
+    external_stop = threading.Event()
+    results: list[TurnResult] = []
+
+    def _run() -> None:
+        results.append(
+            manager.run_ptt_turn(
+                stop_capture_event=external_stop,
+                max_capture_seconds=5.0,
+                speak_response=True,
+            )
+        )
+
+    worker = threading.Thread(target=_run, daemon=True)
+    worker.start()
+    assert audio.capture_started.wait(timeout=1.0) is True
+    assert manager.state is TurnState.LISTENING
+
+    flush_ms = manager.emergency_stop()
+    worker.join(timeout=1.0)
+
+    assert not worker.is_alive()
+    assert flush_ms < 50.0
+    assert external_stop.is_set() is True
+    assert audio.capture_stopped_by_event is True
+    assert manager.state is TurnState.IDLE
+    assert len(results) == 1
+    assert results[0].spoken is False
+    assert results[0].interrupted is True
+    assert tts.utterances == []
+    assert stt.calls == 0
+    assert orca.status_calls == 0
+
+
+def test_emergency_stop_during_thinking_prevents_speaking() -> None:
+    # B-3: emergency_stop() during THINKING must skip speak() cleanly.
+    audio = _SpyAudioIO()
+    tts = MockTts(chunks_per_utterance=2)
+    manager = TurnManager(audio=audio, stt=MockStt(("Trigger stop",)), tts=tts)
+
+    def _aborting_builder(_text: str) -> str:
+        manager.emergency_stop()
+        return "This response must never be spoken"
+
+    stop_ev = threading.Event()
+    stop_ev.set()
+    res = manager.run_ptt_turn(
+        stop_capture_event=stop_ev,
+        response_builder=_aborting_builder,
+        speak_response=True,
+    )
+    assert res.spoken is False
+    assert res.interrupted is True
+    assert tts.utterances == []
+    assert manager.state is TurnState.IDLE
+
+
+def test_interactive_listen_waiter_exits_cleanly_without_stealing_next_line() -> None:
+    # N-5: When capture finishes early, select-based waiter must not steal the next input line.
+    r_fd, w_fd = os.pipe()
+    in_stream = os.fdopen(r_fd, "r", encoding="utf-8", buffering=1)
+    out_stream = io.StringIO()
+    try:
+        audio = _SpyAudioIO(capture_timeout_s=0.04)
+        manager = TurnManager(audio=audio, stt=MockStt(("First turn",)), tts=MockTts())
+
+        # Write Enter to start turn 1; turn 1 times out after 40ms BEFORE 'q\n' is written.
+        os.write(w_fd, b"\n")
+
+        def _send_quit_later() -> None:
+            time.sleep(0.18)
+            os.write(w_fd, b"q\n")
+
+        sender = threading.Thread(target=_send_quit_later, daemon=True)
+        sender.start()
+
+        results = run_interactive_listen(
+            manager,
+            dry_run=False,
+            once=False,
+            input_stream=in_stream,
+            output_stream=out_stream,
+        )
+        sender.join(timeout=1.0)
+        assert len(results) == 1
+        assert "[heard] First turn" in out_stream.getvalue()
+    finally:
+        in_stream.close()
+        os.close(w_fd)
 
 
 def test_barge_in_under_50ms_and_never_touches_orca_workers() -> None:

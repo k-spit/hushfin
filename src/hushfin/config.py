@@ -44,8 +44,12 @@ def resolve_xdg_runtime_dir(env: Mapping[str, str] | None = None) -> Path:
         return Path(raw).expanduser()
     uid = os.getuid()
     run_user = Path(f"/run/user/{uid}")
-    if run_user.is_dir():
-        return run_user
+    try:
+        st = os.lstat(run_user)
+        if not os.path.islink(run_user) and run_user.is_dir() and st.st_uid == uid:
+            return run_user
+    except OSError:
+        pass
     return Path(tempfile.gettempdir()) / f"hushfin-runtime-{uid}"
 
 

@@ -6,6 +6,9 @@ on:
   pull_request:
     branches: ["main"]
 
+permissions:
+  contents: read
+
 jobs:
   test-and-package:
     runs-on: ubuntu-latest
@@ -27,7 +30,7 @@ jobs:
         run: |
           uv venv --python ${{ matrix.python-version }} .venv
           uv pip install --python .venv/bin/python -e ".[dev]"
-          uv pip install --python .venv/bin/python "git+https://github.com/k-spit/mcp-cordon.git@main#subdirectory=packages/py"
+          uv pip install --python .venv/bin/python "git+https://github.com/k-spit/mcp-cordon.git@b78f23c402b465abc412ba5293e22c9484b57a79#subdirectory=packages/py"
 
       - name: Lint with ruff
         run: .venv/bin/ruff check src tests
@@ -36,6 +39,8 @@ jobs:
         run: .venv/bin/mypy src
 
       - name: Run pytest
+        env:
+          HUSHFIN_REQUIRE_CORDON: "1"
         run: .venv/bin/pytest -v
 
       - name: Build sdist and wheel

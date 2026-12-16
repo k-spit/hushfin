@@ -7,12 +7,16 @@ import os
 import signal
 import socket
 import stat
+import subprocess
+import sys
 import threading
+import time
 from pathlib import Path
 
 import pytest
 
 from hushfin.control.socket import (
+    _PEERCRED_STRUCT,
     ControlSocketError,
     ControlSocketInUseError,
     ControlSocketServer,
@@ -61,7 +65,16 @@ def test_socket_permissions_and_commands(short_sock_dir: Path) -> None:
     assert not sock_path.exists()
 
 
-def test_peercred_rejects_mismatched_uid(short_sock_dir: Path) -> None:
+def test_peercred_struct_unsigned_and_rejects_mismatched_uid(short_sock_dir: Path) -> None:
+    # N-1: Linux struct ucred uses signed pid (i) and unsigned uid/gid (I, I).
+    assert _PEERCRED_STRUCT.format == "iII"
+    high_uid = 2**31 + 42
+    packed = _PEERCRED_STRUCT.pack(1234, high_uid, high_uid)
+    pid, uid, gid = _PEERCRED_STRUCT.unpack(packed)
+    assert pid == 1234
+    assert uid == high_uid
+    assert gid == high_uid
+
     sock_path = short_sock_dir / "p" / "c.sock"
     stop_called = False
 
@@ -83,7 +96,9 @@ def test_peercred_rejects_mismatched_uid(short_sock_dir: Path) -> None:
         assert stop_called is False
 
 
-def test_stale_socket_cleanup_vs_active_server_conflict(short_sock_dir: Path) -> None:
+def test_stale_socket_cleanup_vs_active_server_conflict_and_close_safety(
+    short_sock_dir: Path,
+) -> None:
     sock_path = short_sock_dir / "s" / "c.sock"
     sock_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -96,10 +111,149 @@ def test_stale_socket_cleanup_vs_active_server_conflict(short_sock_dir: Path) ->
     with ControlSocketServer(sock_path, on_stop=lambda: 0.0, install_sigusr1=False):
         assert send_control_command(sock_path, "PING").ok is True
 
-        # A second server attempting to bind the same live socket MUST fail closed.
+        # A second server attempting to bind the same live socket MUST fail closed,
+        # and calling close() on the failed instance MUST NOT unlink Server 1's socket (NB-4).
         second = ControlSocketServer(sock_path, on_stop=lambda: 0.0, install_sigusr1=False)
         with pytest.raises(ControlSocketInUseError):
             second.start()
+        second.close()
+
+        assert sock_path.exists()
+        assert send_control_command(sock_path, "PING").ok is True
+
+
+def test_symlink_socket_and_symlink_parent_rejected(short_sock_dir: Path) -> None:
+    # NB-4: Symlinks at socket_path or parent directory must be refused without unlinking targets.
+    real_dir = short_sock_dir / "real_dir"
+    real_dir.mkdir(mode=0o700)
+    target_sock = real_dir / "target.sock"
+    dead = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    dead.bind(str(target_sock))
+    dead.close()
+
+    link_sock = real_dir / "link.sock"
+    link_sock.symlink_to(target_sock)
+    srv = ControlSocketServer(link_sock, on_stop=lambda: 0.0, install_sigusr1=False)
+    with pytest.raises(ControlSocketError, match="symlink"):
+        srv.start()
+    srv.close()
+    assert target_sock.exists()
+    assert link_sock.is_symlink()
+
+    link_dir = short_sock_dir / "link_dir"
+    link_dir.symlink_to(real_dir)
+    srv_parent = ControlSocketServer(
+        link_dir / "c.sock", on_stop=lambda: 0.0, install_sigusr1=False
+    )
+    with pytest.raises(ControlSocketError, match="symlink"):
+        srv_parent.start()
+    srv_parent.close()
+
+
+def test_idle_and_slowloris_clients_do_not_crash_or_block_stop(short_sock_dir: Path) -> None:
+    # B-1: Idle/non-newline/slowloris peers must never crash server or delay STOP >= 50 ms.
+    sock_path = short_sock_dir / "b1" / "c.sock"
+    stop_calls: list[int] = []
+
+    def _on_stop() -> float:
+        stop_calls.append(1)
+        return 1.2
+
+    with ControlSocketServer(
+        sock_path,
+        on_stop=_on_stop,
+        install_sigusr1=False,
+        client_timeout=0.15,
+    ) as srv:
+        # Open an idle non-newline peer and a slowloris peer dripping 1 byte every 25 ms.
+        idle_peer = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        idle_peer.connect(str(sock_path))
+        idle_peer.sendall(b'{"command":"PING"}')  # intentionally no trailing newline
+
+        slow_peer = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        slow_peer.connect(str(sock_path))
+        drip_stop = threading.Event()
+
+        def _drip() -> None:
+            for ch in b'{"command":"PING"}':
+                if drip_stop.is_set():
+                    break
+                try:
+                    slow_peer.sendall(bytes([ch]))
+                except OSError:
+                    break
+                time.sleep(0.025)
+
+        dripper = threading.Thread(target=_drip, daemon=True)
+        dripper.start()
+
+        try:
+            # While both malicious peers are open, STOP must execute in < 50 ms.
+            t0 = time.perf_counter()
+            stop_resp = send_control_command(sock_path, "STOP")
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            assert stop_resp.ok is True
+            assert stop_resp.command == "STOP"
+            assert elapsed_ms < 50.0
+            assert len(stop_calls) == 1
+
+            # Wait past client_timeout (0.15s) to ensure deadline eviction doesn't crash server.
+            time.sleep(0.25)
+            assert srv._thread is not None and srv._thread.is_alive()
+
+            ping_resp = send_control_command(sock_path, "PING")
+            assert ping_resp.ok is True
+        finally:
+            drip_stop.set()
+            dripper.join(timeout=0.5)
+            idle_peer.close()
+            slow_peer.close()
+
+
+def test_oversized_request_and_oversized_response_rejected(short_sock_dir: Path) -> None:
+    # N-2: Server enforces strict _MAX_LINE_BYTES and client caps oversized responses cleanly.
+    sock_path = short_sock_dir / "n2" / "c.sock"
+    with ControlSocketServer(sock_path, on_stop=lambda: 0.0, install_sigusr1=False):
+        client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        client.settimeout(1.0)
+        try:
+            client.connect(str(sock_path))
+            client.sendall(b"A" * 5000 + b"\n")
+            raw = client.recv(4096).decode("utf-8")
+        finally:
+            client.close()
+        parsed = json.loads(raw.splitlines()[0])
+        assert parsed["ok"] is False
+        assert parsed["detail"] == "request exceeds max line length"
+
+        # Server must still be alive and responsive afterward.
+        assert send_control_command(sock_path, "PING").ok is True
+
+    # Verify client caps oversized response from a misbehaving server.
+    fake_sock = short_sock_dir / "n2" / "big.sock"
+    listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    listener.bind(str(fake_sock))
+    listener.listen(1)
+
+    def _serve_huge() -> None:
+        conn, _ = listener.accept()
+        try:
+            _ = conn.recv(1024)
+            conn.sendall(b"x" * 70000 + b"\n")
+        except OSError:
+            pass
+        finally:
+            conn.close()
+
+    t = threading.Thread(target=_serve_huge, daemon=True)
+    t.start()
+    try:
+        with pytest.raises(ControlSocketError, match="exceeded max length"):
+            send_control_command(fake_sock, "PING", timeout=1.0)
+    finally:
+        t.join(timeout=1.0)
+        listener.close()
+        fake_sock.unlink(missing_ok=True)
 
 
 def test_sigusr1_triggers_emergency_stop_callback(short_sock_dir: Path) -> None:
@@ -113,6 +267,44 @@ def test_sigusr1_triggers_emergency_stop_callback(short_sock_dir: Path) -> None:
     with ControlSocketServer(sock_path, on_stop=_on_stop, install_sigusr1=True):
         os.kill(os.getpid(), signal.SIGUSR1)
         assert triggered.wait(timeout=1.0) is True
+
+
+def test_sigusr1_does_not_deadlock_when_main_thread_holds_turn_manager_lock(
+    short_sock_dir: Path,
+) -> None:
+    # B-2: Delivering SIGUSR1 while main thread holds TurnManager._lock must not self-deadlock.
+    sock_path = short_sock_dir / "sig" / "c.sock"
+    script = (
+        "import os, signal, threading, time\n"
+        "from pathlib import Path\n"
+        "from hushfin.cli import DryRunAudioIO\n"
+        "from hushfin.control.socket import ControlSocketServer\n"
+        "from hushfin.turn.manager import TurnManager\n"
+        "from hushfin.voice.stt import MockStt\n"
+        "from hushfin.voice.tts import MockTts\n"
+        "mgr = TurnManager(audio=DryRunAudioIO(), stt=MockStt(), tts=MockTts())\n"
+        "done = threading.Event()\n"
+        "def _on_stop():\n"
+        "    ms = mgr.emergency_stop()\n"
+        "    done.set()\n"
+        "    return ms\n"
+        f"sock = Path({str(sock_path)!r})\n"
+        "with ControlSocketServer(sock, on_stop=_on_stop, install_sigusr1=True):\n"
+        "    with mgr._lock:\n"
+        "        os.kill(os.getpid(), signal.SIGUSR1)\n"
+        "        time.sleep(0.05)\n"
+        "    assert done.wait(timeout=1.0), 'SIGUSR1 stop did not complete'\n"
+        "print('NO_DEADLOCK')\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=3.0,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stderr={proc.stderr!r}"
+    assert "NO_DEADLOCK" in proc.stdout
 
 
 def test_hushfin_ctl_cli_roundtrip_and_missing_socket(

@@ -2,12 +2,14 @@
 
 Domain separation guarantee:
     `barge_in()` and `emergency_stop()` operate strictly on local TTS synthesis and local
-    PipeWire audio playback. They hold no Orca write capability and NEVER cancel or stop
+    PipeWire audio capture/playback. They hold no Orca write capability and NEVER cancel or stop
     Orca NEXUS workers.
 """
 
 from __future__ import annotations
 
+import io
+import select
 import sys
 import threading
 import time
@@ -70,7 +72,9 @@ class TurnManager:
         self._lock = threading.Lock()
         self._state: TurnState = TurnState.IDLE
         self._capture_stop_event = threading.Event()
+        self._active_capture_stop_event: threading.Event | None = None
         self._tts_cancel_event = threading.Event()
+        self._abort_generation: int = 0
         self._last_flush_ms: float | None = None
         self._turn_count: int = 0
 
@@ -105,14 +109,19 @@ class TurnManager:
         with self._lock:
             self._state = new_state
 
-    def barge_in(self) -> float:
-        """Immediately cancel local TTS synthesis and flush PipeWire output (< 50 ms target).
+    def _is_aborted(self, start_generation: int) -> bool:
+        with self._lock:
+            return self._abort_generation != start_generation
 
-        Strictly local: never cancels, interrupts, or signals any Orca worker.
-        """
+    def _trigger_local_stop(self, audit_event: str) -> float:
         t0 = time.perf_counter()
+        with self._lock:
+            self._abort_generation += 1
+            active_capture_ev = self._active_capture_stop_event
         self._tts_cancel_event.set()
         self._capture_stop_event.set()
+        if active_capture_ev is not None:
+            active_capture_ev.set()
         flush_ms = self._audio.flush()
         total_ms = max(flush_ms, (time.perf_counter() - t0) * 1000.0)
         with self._lock:
@@ -120,39 +129,43 @@ class TurnManager:
             self._state = TurnState.IDLE
         if self._audit is not None:
             self._audit.log_event(
-                "barge_in",
+                audit_event,
                 {"flush_latency_ms": round(total_ms, 3), "scope": "local_audio_only"},
             )
         return total_ms
+
+    def barge_in(self) -> float:
+        """Immediately cancel local capture/TTS and flush PipeWire (< 50 ms target).
+
+        Strictly local: never cancels, interrupts, or signals any Orca worker.
+        """
+        return self._trigger_local_stop("barge_in")
 
     def emergency_stop(self) -> float:
         """Local emergency stop alias: halts capture/playback and transitions to IDLE.
 
         Strictly local: never cancels or signals any Orca worker.
         """
-        t0 = time.perf_counter()
-        self._tts_cancel_event.set()
-        self._capture_stop_event.set()
-        flush_ms = self._audio.flush()
-        total_ms = max(flush_ms, (time.perf_counter() - t0) * 1000.0)
-        with self._lock:
-            self._last_flush_ms = total_ms
-            self._state = TurnState.IDLE
-        if self._audit is not None:
-            self._audit.log_event(
-                "emergency_stop",
-                {"flush_latency_ms": round(total_ms, 3), "scope": "local_audio_only"},
-            )
-        return total_ms
+        return self._trigger_local_stop("emergency_stop")
 
-    def speak(self, text: str) -> tuple[bool, float]:
+    def speak(
+        self,
+        text: str,
+        *,
+        _expected_abort_gen: int | None = None,
+    ) -> tuple[bool, float]:
         """Synthesize and stream text through the target output node.
 
         Returns `(completed_without_interrupt, elapsed_ms)`.
         """
         redacted = self._redactor.redact_text(text).text
-        self._tts_cancel_event.clear()
-        self._set_state(TurnState.SPEAKING)
+        with self._lock:
+            if _expected_abort_gen is not None and self._abort_generation != _expected_abort_gen:
+                self._state = TurnState.IDLE
+                return False, 0.0
+            self._tts_cancel_event.clear()
+            self._state = TurnState.SPEAKING
+
         interrupted = False
         elapsed_ms = 0.0
         try:
@@ -180,33 +193,101 @@ class TurnManager:
     ) -> TurnResult:
         """Execute a complete Push-to-Talk turn: LISTENING -> THINKING -> SPEAKING -> IDLE."""
         active_lang = language if language is not None else self._language
-        self._capture_stop_event.clear()
-        self._tts_cancel_event.clear()
 
         if stop_capture_event is not None:
             capture_event = stop_capture_event
         else:
             capture_event = self._capture_stop_event
 
-        self._set_state(TurnState.LISTENING)
+        with self._lock:
+            self._capture_stop_event.clear()
+            self._tts_cancel_event.clear()
+            start_gen = self._abort_generation
+            self._active_capture_stop_event = capture_event
+            self._state = TurnState.LISTENING
+
         pcm = bytearray()
+        transcript: Transcript | None = None
+        aborted_during_capture = False
         try:
-            pcm = self._audio.capture_16k(
-                capture_event,
-                max_seconds=max_capture_seconds,
-            )
-            self._set_state(TurnState.THINKING)
-            transcript = self._stt.transcribe(
-                pcm,
-                sample_rate=16000,
-                language=active_lang,
-            )
+            try:
+                pcm = self._audio.capture_16k(
+                    capture_event,
+                    max_seconds=max_capture_seconds,
+                )
+            finally:
+                with self._lock:
+                    if self._active_capture_stop_event is capture_event:
+                        self._active_capture_stop_event = None
+
+            if self._is_aborted(start_gen):
+                aborted_during_capture = True
+            else:
+                self._set_state(TurnState.THINKING)
+                transcript = self._stt.transcribe(
+                    pcm,
+                    sample_rate=16000,
+                    language=active_lang,
+                )
         finally:
             if not self._keep_audio:
                 zero_bytearray(pcm)
 
+        if aborted_during_capture or transcript is None:
+            self._set_state(TurnState.IDLE)
+            empty_transcript = Transcript(
+                text="",
+                language=active_lang,
+                latency_ms=0.0,
+                provider=self._stt.name,
+                model="",
+            )
+            with self._lock:
+                self._turn_count += 1
+                flush_ms = self._last_flush_ms
+            if self._audit is not None:
+                self._audit.log_event(
+                    "ptt_turn",
+                    {
+                        "language": active_lang,
+                        "stt_provider": self._stt.name,
+                        "stt_model": "",
+                        "stt_latency_ms": 0.0,
+                        "transcript": "",
+                        "response": "",
+                        "spoken": False,
+                        "interrupted": True,
+                        "playback_ms": 0.0,
+                        "keep_audio": self._keep_audio,
+                    },
+                )
+            return TurnResult(
+                transcript=empty_transcript,
+                redacted_text="",
+                response_text="",
+                spoken=False,
+                interrupted=True,
+                playback_ms=0.0,
+                flush_latency_ms=flush_ms,
+            )
+
         redacted_res = self._redactor.redact_text(transcript.text)
         redacted_text = redacted_res.text
+
+        if self._is_aborted(start_gen):
+            self._set_state(TurnState.IDLE)
+            with self._lock:
+                self._turn_count += 1
+                flush_ms = self._last_flush_ms
+            return TurnResult(
+                transcript=transcript,
+                redacted_text=redacted_text,
+                response_text="",
+                spoken=False,
+                interrupted=True,
+                playback_ms=0.0,
+                flush_latency_ms=flush_ms,
+            )
 
         if response_builder is not None:
             response_text = response_builder(redacted_text)
@@ -218,8 +299,14 @@ class TurnManager:
         spoken = False
         interrupted = False
         playback_ms = 0.0
-        if speak_response and redacted_response:
-            completed, playback_ms = self.speak(redacted_response)
+        if self._is_aborted(start_gen):
+            self._set_state(TurnState.IDLE)
+            interrupted = True
+        elif speak_response and redacted_response:
+            completed, playback_ms = self.speak(
+                redacted_response,
+                _expected_abort_gen=start_gen,
+            )
             spoken = completed
             interrupted = not completed
         else:
@@ -267,6 +354,14 @@ class TurnManager:
         if not transcript_text.strip():
             return "No speech detected."
         return f"Heard: {transcript_text.strip()}"
+
+
+def _stream_fileno(stream: TextIO) -> int | None:
+    try:
+        fd = stream.fileno()
+    except (AttributeError, OSError, ValueError, io.UnsupportedOperation):
+        return None
+    return fd if isinstance(fd, int) and fd >= 0 else None
 
 
 def run_interactive_listen(
@@ -332,19 +427,40 @@ def run_interactive_listen(
             continue
 
         stop_ev = threading.Event()
+        waiter: threading.Thread | None = None
         if dry_run:
             stop_ev.set()
         else:
             out_stream.write("Listening... press [Enter] to finish PTT.\n")
             out_stream.flush()
+            stream_fd = _stream_fileno(in_stream)
 
-            def _wait_enter(ev: threading.Event = stop_ev) -> None:
-                try:
-                    in_stream.readline()
-                finally:
-                    ev.set()
+            if stream_fd is not None:
+                def _wait_enter_select(
+                    ev: threading.Event = stop_ev,
+                    fd: int = stream_fd,
+                ) -> None:
+                    try:
+                        while not ev.is_set():
+                            ready, _, _ = select.select([fd], [], [], 0.05)
+                            if ev.is_set():
+                                return
+                            if ready:
+                                in_stream.readline()
+                                ev.set()
+                                return
+                    except (OSError, ValueError):
+                        ev.set()
 
-            waiter = threading.Thread(target=_wait_enter, daemon=True)
+                waiter = threading.Thread(target=_wait_enter_select, daemon=True)
+            else:
+                def _wait_enter_fallback(ev: threading.Event = stop_ev) -> None:
+                    try:
+                        in_stream.readline()
+                    finally:
+                        ev.set()
+
+                waiter = threading.Thread(target=_wait_enter_fallback, daemon=True)
             waiter.start()
 
         try:
@@ -359,6 +475,10 @@ def run_interactive_listen(
         except KeyboardInterrupt:
             manager.emergency_stop()
             break
+        finally:
+            stop_ev.set()
+            if waiter is not None:
+                waiter.join(timeout=0.2)
 
         if once:
             break

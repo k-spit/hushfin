@@ -39,6 +39,8 @@ _UUID_RE = re.compile(
 )
 _LONG_SHA_RE = re.compile(r"\b[0-9a-fA-F]{12,40}\b")
 _POSIX_PATH_RE = re.compile(r"(?:/[A-Za-z0-9._-]+){2,}")
+_GNOME_ORCA_IMPORT_RE = re.compile(r"(?m)^\s*(?:from\s+orca\b|import\s+orca\b)")
+_GNOME_ORCA_EXEC_RE = re.compile(r"(?:/usr/local/bin/orca|/usr/bin/orca|/bin/orca)(?!-ide)\b")
 
 OrcaCommandRunner = Callable[[list[str], float], subprocess.CompletedProcess[str]]
 
@@ -65,8 +67,36 @@ def _default_runner(args: list[str], timeout: float) -> subprocess.CompletedProc
     )
 
 
-def validate_orca_binary_path(raw_path: str | Path) -> str:
+def _looks_like_gnome_screen_reader(path: Path) -> bool:
+    """Lightweight defense-in-depth header check rejecting the Python GNOME `orca` screen reader."""
+    try:
+        with path.open("rb") as fh:
+            head = fh.read(4096)
+    except OSError:
+        return False
+    if b"\x00" in head[:256]:
+        # Compiled binary (e.g. ELF), not the Python GNOME screen reader script.
+        return False
+    text = head.decode("utf-8", errors="ignore")
+    if "The Orca Team" in text:
+        return True
+    if "orca.orca" in text or _GNOME_ORCA_IMPORT_RE.search(text) is not None:
+        return True
+    if _GNOME_ORCA_EXEC_RE.search(text) is not None:
+        return True
+    return False
+
+
+def validate_orca_binary_path(
+    raw_path: str | Path,
+    *,
+    which_fn: Callable[[str], str | None] = shutil.which,
+    _depth: int = 0,
+) -> str:
     """Validate that a binary path is NOT `/usr/bin/orca` or the GNOME `orca` screen reader."""
+    if _depth > 3:
+        raise UnsafeOrcaBinaryError("Exceeded maximum Orca binary validation recursion depth.")
+
     raw_str = str(raw_path).strip()
     if not raw_str:
         raise UnsafeOrcaBinaryError("Orca CLI binary path cannot be empty.")
@@ -76,6 +106,15 @@ def validate_orca_binary_path(raw_path: str | Path) -> str:
             "Refusing to execute bare `orca`: that resolves to the GNOME screen reader, "
             "not `orca-ide`."
         )
+
+    # Resolve bare command names through PATH first so symlinks to `/usr/bin/orca` cannot bypass.
+    if "/" not in raw_str and os.sep not in raw_str and not Path(raw_str).is_absolute():
+        located = which_fn(raw_str)
+        if not located:
+            raise OrcaAdapterError(
+                f"Orca CLI command {raw_str!r} was not found in PATH."
+            )
+        raw_str = located
 
     candidate = Path(raw_str).expanduser()
     resolved = candidate.resolve(strict=False)
@@ -89,14 +128,31 @@ def validate_orca_binary_path(raw_path: str | Path) -> str:
             )
 
     if resolved.name == "orca" or candidate.name == "orca":
-        sibling_ide = candidate.with_name("orca-ide")
-        if sibling_ide.is_file() and os.access(sibling_ide, os.X_OK):
-            resolved_sibling = sibling_ide.resolve(strict=False)
-            if str(resolved_sibling) not in _FORBIDDEN_SCREEN_READER_PATHS:
-                return str(sibling_ide)
+        if _depth == 0 and candidate.name == "orca":
+            sibling_ide = candidate.with_name("orca-ide")
+            if sibling_ide.exists() or sibling_ide.is_symlink():
+                return validate_orca_binary_path(
+                    sibling_ide,
+                    which_fn=which_fn,
+                    _depth=_depth + 1,
+                )
         raise UnsafeOrcaBinaryError(
             f"Refusing to execute {raw_str!r} (resolved to {resolved}): "
             "executable is named `orca` without a verified `orca-ide` shim sibling."
+        )
+
+    if not resolved.exists() or not resolved.is_file():
+        raise OrcaAdapterError(
+            f"Orca CLI binary {raw_str!r} (resolved to {resolved}) does not exist as a file."
+        )
+    if not os.access(resolved, os.X_OK):
+        raise OrcaAdapterError(
+            f"Orca CLI binary {raw_str!r} (resolved to {resolved}) is not executable."
+        )
+    if _looks_like_gnome_screen_reader(resolved):
+        raise UnsafeOrcaBinaryError(
+            f"Refusing to execute {raw_str!r} (resolved to {resolved}): "
+            "file signature matches the GNOME `orca` screen reader."
         )
 
     return str(candidate)
@@ -112,19 +168,19 @@ def resolve_orca_cli_binary(
     source_env = env if env is not None else os.environ
 
     if configured_path is not None and configured_path.strip():
-        return validate_orca_binary_path(configured_path)
+        return validate_orca_binary_path(configured_path, which_fn=which_fn)
 
     env_cmd = source_env.get("ORCA_CLI_COMMAND", "").strip()
     if env_cmd:
-        return validate_orca_binary_path(env_cmd)
+        return validate_orca_binary_path(env_cmd, which_fn=which_fn)
 
     local_bin = Path.home() / ".local" / "bin" / "orca-ide"
     if local_bin.is_file() and os.access(local_bin, os.X_OK):
-        return validate_orca_binary_path(local_bin)
+        return validate_orca_binary_path(local_bin, which_fn=which_fn)
 
     which_ide = which_fn("orca-ide")
     if which_ide:
-        return validate_orca_binary_path(which_ide)
+        return validate_orca_binary_path(which_ide, which_fn=which_fn)
 
     raise OrcaAdapterError(
         "Could not locate `orca-ide` CLI binary. Set `ORCA_CLI_COMMAND`, install "
@@ -138,17 +194,43 @@ def assert_readonly_subcommand(subcommand: Sequence[str]) -> None:
     for allowed in ALLOWED_READONLY_SUBCOMMANDS:
         if len(tokens) >= len(allowed) and tokens[: len(allowed)] == allowed:
             rest = tokens[len(allowed) :]
+            allow_bot_flag = allowed[0] == "bot"
+            saw_json = False
+            saw_bot = False
             i = 0
             while i < len(rest):
                 tok = rest[i]
                 if tok == "--json":
+                    saw_json = True
                     i += 1
-                elif tok == "--bot" and i + 1 < len(rest):
+                elif tok == "--bot":
+                    if not allow_bot_flag:
+                        raise OrcaReadOnlyViolationError(
+                            f"Flag '--bot' is not permitted for subcommand {allowed!r}."
+                        )
+                    if saw_bot:
+                        raise OrcaReadOnlyViolationError(
+                            "Duplicate '--bot' flag in read-only Orca call."
+                        )
+                    if i + 1 >= len(rest):
+                        raise OrcaReadOnlyViolationError(
+                            "Flag '--bot' requires a non-empty bot name argument."
+                        )
+                    bot_arg = rest[i + 1].strip()
+                    if not bot_arg or bot_arg.startswith("-"):
+                        raise OrcaReadOnlyViolationError(
+                            f"Invalid '--bot' argument {rest[i + 1]!r} in read-only Orca call."
+                        )
+                    saw_bot = True
                     i += 2
                 else:
                     raise OrcaReadOnlyViolationError(
                         f"Disallowed flag or positional argument {tok!r} in read-only Orca call."
                     )
+            if not saw_json:
+                raise OrcaReadOnlyViolationError(
+                    "Read-only Orca subcommands must include '--json'."
+                )
             return
     raise OrcaReadOnlyViolationError(
         f"Subcommand {tokens!r} is not permitted in Phase 1 read-only mode."
@@ -179,24 +261,37 @@ def format_speech_summary(
     redactor: Redactor | None = None,
 ) -> str:
     """Build a concise, redacted, speech-friendly Orca status summary."""
+    active_redactor = redactor if redactor is not None else HushfinRedactor()
+    safe_bot_name = active_redactor.redact_text(bot_name).text
+
     parts: list[str] = []
     if not home_chat_present:
-        parts.append(f"{bot_name} Home Chat was not detected.")
+        parts.append(f"{safe_bot_name} Home Chat was not detected.")
 
     if waiting_item_count > 0:
         noun = "item" if waiting_item_count == 1 else "items"
         if needs_you_titles:
-            top_titles = ", ".join(_clean_for_speech(t) for t in needs_you_titles[:2] if t.strip())
+            # Redact every title BEFORE _clean_for_speech() truncates at 120 chars.
+            cleaned_titles: list[str] = []
+            for raw_title in needs_you_titles[:2]:
+                if not raw_title.strip():
+                    continue
+                redacted_title = active_redactor.redact_text(raw_title).text
+                cleaned = _clean_for_speech(redacted_title)
+                if cleaned:
+                    cleaned_titles.append(cleaned)
+            top_titles = ", ".join(cleaned_titles)
             if top_titles:
                 parts.append(
-                    f"{bot_name} has {waiting_item_count} waiting {noun}, including: {top_titles}."
+                    f"{safe_bot_name} has {waiting_item_count} waiting {noun}, "
+                    f"including: {top_titles}."
                 )
             else:
-                parts.append(f"{bot_name} has {waiting_item_count} waiting {noun}.")
+                parts.append(f"{safe_bot_name} has {waiting_item_count} waiting {noun}.")
         else:
-            parts.append(f"{bot_name} has {waiting_item_count} waiting {noun}.")
+            parts.append(f"{safe_bot_name} has {waiting_item_count} waiting {noun}.")
     else:
-        parts.append(f"{bot_name} has no items waiting on you.")
+        parts.append(f"{safe_bot_name} has no items waiting on you.")
 
     if in_progress_item_count > 0:
         noun = "item" if in_progress_item_count == 1 else "items"
@@ -212,7 +307,6 @@ def format_speech_summary(
         parts.append("No agents are actively working right now.")
 
     raw_summary = " ".join(parts)
-    active_redactor = redactor if redactor is not None else HushfinRedactor()
     return active_redactor.redact_text(raw_summary).text
 
 
@@ -244,6 +338,9 @@ class OrcaCliReadAdapter:
         """Resolve and validate the `orca-ide` binary path."""
         return resolve_orca_cli_binary(self._configured_cli_path, env=self._env)
 
+    def _redact_err_text(self, text: str) -> str:
+        return self._redactor.redact_text(text).text
+
     def _run_readonly_json(self, subcommand: Sequence[str]) -> dict[str, Any]:
         assert_readonly_subcommand(subcommand)
         binary = self.resolve_binary()
@@ -251,26 +348,30 @@ class OrcaCliReadAdapter:
         try:
             proc = self._runner(cmd, self._timeout)
         except (OSError, subprocess.SubprocessError) as exc:
-            raise OrcaAdapterError(f"Failed executing read-only Orca command: {exc}") from exc
+            safe_exc = self._redact_err_text(str(exc))
+            raise OrcaAdapterError(
+                f"Failed executing read-only Orca command: {safe_exc}"
+            ) from exc
 
         stdout = (proc.stdout or "").strip()
         if not stdout:
-            stderr = (proc.stderr or "").strip()
+            stderr = self._redact_err_text((proc.stderr or "").strip())
             raise OrcaAdapterError(
                 f"Orca command returned empty stdout (rc={proc.returncode}): {stderr}"
             )
         try:
             envelope: Any = json.loads(stdout)
         except json.JSONDecodeError as exc:
-            raise OrcaAdapterError(f"Invalid JSON from Orca CLI: {exc}") from exc
+            safe_exc = self._redact_err_text(str(exc))
+            raise OrcaAdapterError(f"Invalid JSON from Orca CLI: {safe_exc}") from exc
 
         if not isinstance(envelope, dict):
             raise OrcaAdapterError("Unexpected Orca JSON envelope: expected object.")
         if not envelope.get("ok", False):
             err = envelope.get("error")
             if isinstance(err, dict):
-                msg = str(err.get("message", "unknown error"))
-                code = str(err.get("code", "error"))
+                msg = self._redact_err_text(str(err.get("message", "unknown error")))
+                code = self._redact_err_text(str(err.get("code", "error")))
                 raise OrcaAdapterError(f"Orca CLI error ({code}): {msg}")
             raise OrcaAdapterError("Orca CLI returned ok=false.")
 
@@ -319,7 +420,7 @@ class OrcaCliReadAdapter:
                 in_progress_item_count=0,
                 query_latency_ms=elapsed_ms,
                 speech_summary="Orca CLI is not available.",
-                errors=(str(exc),),
+                errors=(self._redact_err_text(str(exc)),),
             )
 
         def _call_safe(
@@ -342,7 +443,7 @@ class OrcaCliReadAdapter:
             agents_res, agents_err = f_agents.result()
 
         if chats_err is not None:
-            warnings.append(f"bot chats unavailable: {chats_err}")
+            warnings.append(self._redact_err_text(f"bot chats unavailable: {chats_err}"))
         elif chats_res is not None:
             chats = chats_res.get("chats", [])
             if isinstance(chats, list):
@@ -352,7 +453,7 @@ class OrcaCliReadAdapter:
                 )
 
         if items_err is not None:
-            errors.append(f"bot item list failed: {items_err}")
+            errors.append(self._redact_err_text(f"bot item list failed: {items_err}"))
         elif items_res is not None:
             raw_items = items_res.get("items", [])
             counts = items_res.get("counts", {})
@@ -376,14 +477,14 @@ class OrcaCliReadAdapter:
                     in_progress_item_count = max(in_progress_item_count, int(counts["in_progress"]))
 
         if work_err is not None:
-            warnings.append(f"bot work list unavailable: {work_err}")
+            warnings.append(self._redact_err_text(f"bot work list unavailable: {work_err}"))
         elif work_res is not None:
             work_items = work_res.get("items", [])
             if isinstance(work_items, list):
                 active_work_count = len(work_items)
 
         if agents_err is not None:
-            errors.append(f"agent list failed: {agents_err}")
+            errors.append(self._redact_err_text(f"agent list failed: {agents_err}"))
         elif agents_res is not None:
             agents = agents_res.get("agents", [])
             if isinstance(agents, list):

@@ -62,6 +62,93 @@ def test_onnx_asr_model_aliases_and_missing_dependency_error(
         stt.transcribe(b"\x00\x00" * 160)
 
 
+def test_onnx_asr_odd_byte_alignment_waveform_zeroing_and_auto_model_switching(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # NB-8: Odd-length PCM truncates cleanly, waveform is zeroed, and `auto` switches models.
+    loaded_models: list[str] = []
+    seen_waveforms: list[Any] = []
+
+    class _FakeArray:
+        def __init__(self, values: list[float]) -> None:
+            self.values = values
+
+        def astype(self, _dtype: Any) -> _FakeArray:
+            return _FakeArray([float(v) for v in self.values])
+
+        def __truediv__(self, divisor: float) -> _FakeArray:
+            return _FakeArray([v / divisor for v in self.values])
+
+        def fill(self, val: float) -> None:
+            self.values = [val for _ in self.values]
+
+    class _FakeNumpy:
+        int16 = "int16"
+        float32 = "float32"
+
+        @staticmethod
+        def frombuffer(buf: Any, dtype: Any) -> _FakeArray:
+            del dtype
+            raw = bytes(buf)
+            if len(raw) % 2 != 0:
+                raise ValueError("buffer size must be a multiple of element size")
+            samples = [
+                int.from_bytes(raw[i : i + 2], "little", signed=True)
+                for i in range(0, len(raw), 2)
+            ]
+            return _FakeArray([float(s) for s in samples])
+
+    class _FakeAdapter:
+        def __init__(self, model_id: str) -> None:
+            self.model_id = model_id
+
+        def recognize(self, waveform: Any, **_kwargs: Any) -> str:
+            seen_waveforms.append(waveform)
+            return f"recognized:{self.model_id}:{len(waveform.values)}"
+
+    def _load_model(model_id: str, **_kwargs: Any) -> _FakeAdapter:
+        loaded_models.append(model_id)
+        return _FakeAdapter(model_id)
+
+    fake_onnx_asr = types.SimpleNamespace(load_model=_load_model)
+    real_import = importlib.import_module
+
+    def _mock_import(name: str, package: str | None = None) -> Any:
+        if name == "onnx_asr":
+            return fake_onnx_asr
+        if name == "numpy":
+            return _FakeNumpy
+        return real_import(name, package)
+
+    monkeypatch.setattr(importlib, "import_module", _mock_import)
+
+    stt = OnnxAsrStt(model="auto")
+    # Odd-length 5-byte buffer -> aligned to 4 bytes (2 samples).
+    pcm_odd = bytearray(b"\x10\x00\x20\x00\xff")
+    t_en = stt.transcribe(pcm_odd, language="en")
+    assert t_en.model == "nemo-parakeet-tdt-0.6b-v3"
+    assert t_en.text == "recognized:nemo-parakeet-tdt-0.6b-v3:2"
+
+    # Switching to German must load and use the Canary model instead of reusing English adapter.
+    t_de = stt.transcribe(b"\x01\x00\x02\x00\x03", language="de")
+    assert t_de.model == "nemo-canary-1b-v2"
+    assert t_de.text == "recognized:nemo-canary-1b-v2:2"
+
+    # Calling English again reuses cached adapter (no third load_model call).
+    t_en_2 = stt.transcribe(b"\x01\x00", language="en")
+    assert t_en_2.model == "nemo-parakeet-tdt-0.6b-v3"
+    assert loaded_models == ["nemo-parakeet-tdt-0.6b-v3", "nemo-canary-1b-v2"]
+
+    # All float32 waveforms must be wiped with 0.0 in finally:.
+    assert len(seen_waveforms) == 3
+    for wf in seen_waveforms:
+        assert all(v == 0.0 for v in wf.values)
+
+    # Single trailing byte (< 2) returns empty transcript cleanly.
+    t_empty = stt.transcribe(b"\x01", language="en")
+    assert t_empty.text == ""
+
+
 def test_local_onnx_tts_missing_dependency_and_streaming_cancel(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -121,6 +208,32 @@ def test_local_onnx_tts_missing_dependency_and_streaming_cancel(
     assert len(out_chunks) == 1
     assert out_chunks[0].text_segment == "One."
     assert out_chunks[0].sample_rate == 22050
+
+    # Compatibility fallback for piper-tts 1.2.x `synthesize_stream_raw`.
+    class _LegacyVoice:
+        config = types.SimpleNamespace(sample_rate=22050)
+
+        @classmethod
+        def load(cls, *_args: Any, **_kwargs: Any) -> _LegacyVoice:
+            return cls()
+
+        def synthesize(self, text: str, wav_file: Any) -> None:
+            del text, wav_file
+
+        def synthesize_stream_raw(self, text: str) -> list[bytes]:
+            return [b"\x02\x00" * max(2, len(text))]
+
+    fake_legacy_mod = types.SimpleNamespace(PiperVoice=_LegacyVoice)
+    def _mock_legacy(name: str, package: str | None = None) -> Any:
+        if name == "piper_tts":
+            return fake_legacy_mod
+        return real_import(name, package)
+
+    monkeypatch.setattr(importlib, "import_module", _mock_legacy)
+    legacy_tts = LocalOnnxTts(model_path=fake_model)
+    legacy_chunks = list(legacy_tts.synthesize_stream("Legacy fallback."))
+    assert len(legacy_chunks) == 1
+    assert legacy_chunks[0].sample_rate == 22050
 
 
 def test_mock_stt_and_mock_tts() -> None:

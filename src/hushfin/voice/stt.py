@@ -10,6 +10,9 @@ from typing import Any
 
 from hushfin.interfaces import LanguageCode, Transcript
 
+# Friendly Hushfin aliases mapped to upstream `onnx-asr` model IDs.
+# Note: `canary:180m-flash` currently maps to `nemo-canary-1b-v2` (~1B params),
+# which is the upstream EN/DE Canary model exposed by `onnx-asr`.
 STT_MODEL_ALIASES: dict[str, str] = {
     "parakeet:v3": "nemo-parakeet-tdt-0.6b-v3",
     "canary:180m-flash": "nemo-canary-1b-v2",
@@ -36,7 +39,9 @@ def resolve_stt_model_name(model: str, language: LanguageCode = "en") -> str:
 class OnnxAsrStt:
     """CPU-only ONNX ASR provider wrapping `onnx-asr` with lazy initialization.
 
-    Supports `parakeet:v3` (English) and `canary:180m-flash` (EN/DE) without touching GPU VRAM.
+    Supports `parakeet:v3` (`nemo-parakeet-tdt-0.6b-v3`, English) and
+    `canary:180m-flash` (currently aliased to `nemo-canary-1b-v2`, EN/DE)
+    strictly on CPU without touching GPU VRAM.
     """
 
     def __init__(
@@ -50,7 +55,7 @@ class OnnxAsrStt:
         self._resolved_model = resolve_stt_model_name(model)
         self._quantization = quantization
         self._providers = tuple(providers)
-        self._adapter: Any | None = None
+        self._adapters: dict[str, Any] = {}
 
     @property
     def name(self) -> str:
@@ -64,7 +69,7 @@ class OnnxAsrStt:
     def resolved_model(self) -> str:
         return self._resolved_model
 
-    def _ensure_loaded(self, language: LanguageCode) -> tuple[Any, Any]:
+    def _ensure_loaded(self, language: LanguageCode) -> tuple[Any, Any, str]:
         try:
             onnx_asr = importlib.import_module("onnx_asr")
             numpy = importlib.import_module("numpy")
@@ -75,14 +80,16 @@ class OnnxAsrStt:
                 "pip install 'hushfin[local-stt]'"
             ) from exc
 
-        if self._adapter is None:
-            model_id = resolve_stt_model_name(self._requested_model, language)
-            self._resolved_model = model_id
+        model_id = resolve_stt_model_name(self._requested_model, language)
+        self._resolved_model = model_id
+        adapter = self._adapters.get(model_id)
+        if adapter is None:
             load_kwargs: dict[str, Any] = {"providers": list(self._providers)}
             if self._quantization:
                 load_kwargs["quantization"] = self._quantization
-            self._adapter = onnx_asr.load_model(model_id, **load_kwargs)
-        return self._adapter, numpy
+            adapter = onnx_asr.load_model(model_id, **load_kwargs)
+            self._adapters[model_id] = adapter
+        return adapter, numpy, model_id
 
     def transcribe(
         self,
@@ -93,25 +100,33 @@ class OnnxAsrStt:
     ) -> Transcript:
         """Transcribe raw mono s16le PCM bytes on CPU via `onnx-asr`."""
         t0 = time.perf_counter()
-        adapter, np = self._ensure_loaded(language)
+        adapter, np, model_id = self._ensure_loaded(language)
 
-        if len(pcm_s16le) < 2:
+        # Align odd-length PCM buffers down to an even 16-bit sample boundary.
+        aligned_len = len(pcm_s16le) & ~1
+        if aligned_len < 2:
             return Transcript(
                 text="",
                 language=language,
                 latency_ms=(time.perf_counter() - t0) * 1000.0,
                 provider=self.name,
-                model=self._resolved_model,
+                model=model_id,
             )
 
-        samples_i16 = np.frombuffer(pcm_s16le, dtype=np.int16)
-        waveform = samples_i16.astype(np.float32) / 32768.0
+        with memoryview(pcm_s16le) as full_view:
+            samples_i16 = np.frombuffer(full_view[:aligned_len], dtype=np.int16)
+            waveform = samples_i16.astype(np.float32) / 32768.0
+            del samples_i16
 
-        kwargs: dict[str, Any] = {"sample_rate": sample_rate}
-        if language in ("en", "de"):
-            kwargs["language"] = language
+        try:
+            kwargs: dict[str, Any] = {"sample_rate": sample_rate}
+            if language in ("en", "de"):
+                kwargs["language"] = language
 
-        result = adapter.recognize(waveform, **kwargs)
+            result = adapter.recognize(waveform, **kwargs)
+        finally:
+            waveform.fill(0.0)
+
         if isinstance(result, str):
             text = result.strip()
         elif isinstance(result, list):
@@ -125,7 +140,7 @@ class OnnxAsrStt:
             language=language,
             latency_ms=elapsed_ms,
             provider=self.name,
-            model=self._resolved_model,
+            model=model_id,
         )
 
 

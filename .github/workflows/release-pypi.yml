@@ -27,37 +27,80 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Verify package version matches git tag
-        if: startsWith(github.ref, 'refs/tags/v')
+      - name: Create virtual environment and install dependencies
         run: |
-          python3 - <<'PY'
-          import os, tomllib
+          uv venv --python 3.12 .venv
+          uv pip install --python .venv/bin/python -e ".[dev]"
+          uv pip install --python .venv/bin/python "git+https://github.com/k-spit/mcp-cordon.git@b78f23c402b465abc412ba5293e22c9484b57a79#subdirectory=packages/py"
+
+      - name: Verify package version matches hushfin.__version__ and git tag
+        run: |
+          .venv/bin/python - <<'PY'
+          import os
+          import tomllib
+          import hushfin
+
           with open("pyproject.toml", "rb") as fh:
               version = tomllib.load(fh)["project"]["version"]
-          tag = os.environ["GITHUB_REF_NAME"]
-          expected = f"v{version}"
-          assert tag == expected, f"Tag {tag!r} does not match pyproject.toml version {expected!r}"
-          print(f"Verified tag {tag} matches pyproject.toml version {version}")
+          assert hushfin.__version__ == version, (
+              f"hushfin.__version__ ({hushfin.__version__!r}) != pyproject.toml ({version!r})"
+          )
+          ref = os.environ.get("GITHUB_REF", "")
+          if ref.startswith("refs/tags/v"):
+              tag = os.environ["GITHUB_REF_NAME"]
+              expected = f"v{version}"
+              assert tag == expected, (
+                  f"Tag {tag!r} does not match pyproject.toml version {expected!r}"
+              )
+              print(f"Verified tag {tag} matches pyproject.toml and hushfin.__version__ ({version})")
+          else:
+              print(f"Verified hushfin.__version__ == pyproject.toml ({version})")
           PY
 
-      - name: Verify zero direct VCS/path URLs in pyproject.toml
+      - name: Verify zero direct URLs in pyproject.toml dependencies
         run: |
-          python3 - <<'PY'
-          import pathlib
-          text = pathlib.Path("pyproject.toml").read_text(encoding="utf-8")
-          for forbidden in ("git+https://", "git+ssh://", "file://", "@ /"):
-              assert forbidden not in text, f"Forbidden dependency reference found: {forbidden}"
-          print("Verified pyproject.toml has zero VCS or local path URLs")
+          .venv/bin/python - <<'PY'
+          import tomllib
+
+          with open("pyproject.toml", "rb") as fh:
+              data = tomllib.load(fh)
+
+          project = data.get("project", {})
+          dep_groups: dict[str, list[str]] = {
+              "build-system.requires": list(data.get("build-system", {}).get("requires", [])),
+              "project.dependencies": list(project.get("dependencies", [])),
+          }
+          for extra, deps in project.get("optional-dependencies", {}).items():
+              dep_groups[f"project.optional-dependencies.{extra}"] = list(deps)
+
+          for group_name, deps in dep_groups.items():
+              for spec in deps:
+                  assert "@" not in spec, (
+                      f"Direct URL dependency not allowed for PyPI in {group_name}: {spec!r}"
+                  )
+                  for forbidden in ("git+https://", "git+ssh://", "file://"):
+                      assert forbidden not in spec, (
+                          f"Forbidden VCS/path reference in {group_name}: {spec!r}"
+                      )
+          print("Verified pyproject.toml has zero direct URL, VCS, or local path dependencies")
           PY
+
+      - name: Lint with ruff
+        run: .venv/bin/ruff check src tests
+
+      - name: Type check with mypy
+        run: .venv/bin/mypy src
+
+      - name: Run pytest
+        env:
+          HUSHFIN_REQUIRE_CORDON: "1"
+        run: .venv/bin/pytest -v
 
       - name: Build sdist and wheel
         run: uv build
 
       - name: Check distributions with twine
-        run: |
-          uv venv --python 3.12 .venv
-          uv pip install --python .venv/bin/python twine
-          .venv/bin/twine check dist/*
+        run: .venv/bin/twine check dist/*
 
       - name: Upload dist artifact
         uses: actions/upload-artifact@v4

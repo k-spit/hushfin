@@ -12,8 +12,10 @@ from typing import Any
 import pytest
 
 from hushfin.audio.pipewire import (
+    AmbiguousTargetNodeError,
     PipeWireAudioIO,
     PipeWireDiscovery,
+    PipeWireError,
     TargetNodeNotFoundError,
     zero_bytearray,
 )
@@ -26,6 +28,7 @@ _SAMPLE_SOURCES = [
         "description": "Monitor of Studio Interface",
         "mute": False,
         "state": "RUNNING",
+        "properties": {"device.class": "monitor"},
     },
     {
         "index": 52,
@@ -33,6 +36,7 @@ _SAMPLE_SOURCES = [
         "description": "Studio Interface Mic",
         "mute": False,
         "state": "SUSPENDED",
+        "properties": {"device.class": "sound"},
     },
     {
         "index": 53,
@@ -43,6 +47,7 @@ _SAMPLE_SOURCES = [
         "description": "Monitor of Logitech H570e Stereo",
         "mute": False,
         "state": "SUSPENDED",
+        "properties": {"device.class": "monitor"},
     },
     {
         "index": 54,
@@ -50,6 +55,7 @@ _SAMPLE_SOURCES = [
         "description": "Logitech H570e Stereo",
         "mute": True,
         "state": "RUNNING",
+        "properties": {"device.class": "sound"},
     },
 ]
 
@@ -94,15 +100,28 @@ def _make_pactl_runner(
 
 def test_discovery_uses_lc_all_c_excludes_monitors_and_warns_on_mute() -> None:
     envs: list[dict[str, str]] = []
+    # Also include a source whose name lacks `.monitor` but has device.class == "monitor" (NB-1).
+    sources_with_prop_monitor = [
+        *_SAMPLE_SOURCES,
+        {
+            "index": 99,
+            "name": "virtual_loopback_Logitech_H570e",
+            "description": "Virtual Loopback Monitor",
+            "mute": False,
+            "state": "IDLE",
+            "properties": {"device.class": "monitor"},
+        },
+    ]
     discovery = PipeWireDiscovery(
         input_pattern="Logitech_H570e",
         output_pattern="Logitech_H570e",
         pactl_binary="/usr/bin/pactl",
-        runner=_make_pactl_runner(_SAMPLE_SOURCES, _SAMPLE_SINKS, envs),
+        runner=_make_pactl_runner(sources_with_prop_monitor, _SAMPLE_SINKS, envs),
     )
 
     non_monitor_sources = discovery.list_sources(include_monitors=False)
     assert all(not src.name.endswith(".monitor") for src in non_monitor_sources)
+    assert all(src.name != "virtual_loopback_Logitech_H570e" for src in non_monitor_sources)
     assert len(non_monitor_sources) == 2
     assert all(env.get("LC_ALL") == "C" for env in envs)
 
@@ -115,6 +134,43 @@ def test_discovery_uses_lc_all_c_excludes_monitors_and_warns_on_mute() -> None:
     assert health.output_device.name.startswith("alsa_output.usb-Logitech_Inc_Logitech_H570e")
     assert any("MUTED" in w for w in health.warnings)
     assert health.errors == ()
+
+
+def test_ambiguous_pattern_and_pactl_timeout_fail_closed() -> None:
+    # NB-1: Ambiguous pattern matching multiple USB devices MUST fail closed.
+    envs: list[dict[str, str]] = []
+    discovery = PipeWireDiscovery(
+        input_pattern="usb",
+        output_pattern="usb",
+        pactl_binary="/usr/bin/pactl",
+        runner=_make_pactl_runner(_SAMPLE_SOURCES, _SAMPLE_SINKS, envs),
+    )
+    with pytest.raises(AmbiguousTargetNodeError):
+        discovery.find_input_device()
+    with pytest.raises(AmbiguousTargetNodeError):
+        discovery.find_output_device()
+
+    health = discovery.check_health()
+    assert health.ok is False
+    assert len(health.errors) == 2
+
+    # pactl timeout / OSError must be wrapped as PipeWireError so check_health never crashes.
+    def _timeout_runner(
+        args: list[str],
+        _env: dict[str, str],
+        timeout: float,
+    ) -> subprocess.CompletedProcess[str]:
+        raise subprocess.TimeoutExpired(args, timeout)
+
+    timeout_disc = PipeWireDiscovery(
+        pactl_binary="/usr/bin/pactl",
+        runner=_timeout_runner,
+    )
+    with pytest.raises(PipeWireError):
+        timeout_disc.list_sinks()
+    timeout_health = timeout_disc.check_health()
+    assert timeout_health.ok is False
+    assert len(timeout_health.errors) == 2
 
 
 def test_fail_closed_when_target_node_missing_never_falls_back() -> None:
@@ -148,6 +204,43 @@ def test_fail_closed_when_target_node_missing_never_falls_back() -> None:
     assert popen_called is False
 
 
+@pytest.mark.parametrize("bad_name", ["--format=u8", "0", "auto", "bad name", "bad\x00node"])
+def test_invalid_target_node_names_rejected_before_popen(bad_name: str) -> None:
+    # NB-3: Reject leading-dash, "0", "auto", whitespace, and NUL target node names.
+    envs: list[dict[str, str]] = []
+    bad_sources = [
+        {"index": 1, "name": bad_name, "description": "BadTarget", "mute": False, "state": "IDLE"}
+    ]
+    bad_sinks = [
+        {"index": 2, "name": bad_name, "description": "BadTarget", "mute": False, "state": "IDLE"}
+    ]
+    discovery = PipeWireDiscovery(
+        input_pattern="BadTarget",
+        output_pattern="BadTarget",
+        pactl_binary="/usr/bin/pactl",
+        runner=_make_pactl_runner(bad_sources, bad_sinks, envs),
+    )
+    popen_called = False
+
+    def _forbid_popen(*_args: Any, **_kwargs: Any) -> Any:
+        nonlocal popen_called
+        popen_called = True
+        raise AssertionError("Popen must not run for invalid target node name.")
+
+    audio = PipeWireAudioIO(
+        discovery=discovery,
+        pw_record_binary="/usr/bin/pw-record",
+        pw_play_binary="/usr/bin/pw-play",
+        popen_factory=_forbid_popen,
+    )
+
+    with pytest.raises(PipeWireError):
+        audio.capture_16k(threading.Event(), max_seconds=0.1)
+    with pytest.raises(PipeWireError):
+        audio.play_stream(iter([PcmChunk(data=b"\x00\x00" * 160)]))
+    assert popen_called is False
+
+
 def test_subprocess_args_bind_explicit_target_nodes() -> None:
     envs: list[dict[str, str]] = []
     discovery = PipeWireDiscovery(
@@ -157,9 +250,11 @@ def test_subprocess_args_bind_explicit_target_nodes() -> None:
         runner=_make_pactl_runner(_SAMPLE_SOURCES, _SAMPLE_SINKS, envs),
     )
     recorded_cmds: list[list[str]] = []
+    recorded_stderrs: list[Any] = []
 
     def _fake_popen(cmd: list[str], **kwargs: Any) -> subprocess.Popen[bytes]:
         recorded_cmds.append(cmd)
+        recorded_stderrs.append(kwargs.get("stderr"))
         if "pw-record" in cmd[0]:
             return subprocess.Popen(
                 [sys.executable, "-c", "import sys; sys.stdout.buffer.write(b'\\x01\\x02' * 64)"],
@@ -184,8 +279,7 @@ def test_subprocess_args_bind_explicit_target_nodes() -> None:
     assert len(pcm) == 128
     assert recorded_cmds[0] == [
         "/usr/bin/pw-record",
-        "--target",
-        "alsa_input.usb-Logitech_Inc_Logitech_H570e_Stereo_00000000-00.analog-stereo",
+        "--target=alsa_input.usb-Logitech_Inc_Logitech_H570e_Stereo_00000000-00.analog-stereo",
         "--rate",
         "16000",
         "--channels",
@@ -198,8 +292,7 @@ def test_subprocess_args_bind_explicit_target_nodes() -> None:
     audio.play_stream(iter([PcmChunk(data=b"\x00\x00" * 160, sample_rate=24000, channels=1)]))
     assert recorded_cmds[1] == [
         "/usr/bin/pw-play",
-        "--target",
-        "alsa_output.usb-Logitech_Inc_Logitech_H570e_Stereo_00000000-00.analog-stereo",
+        "--target=alsa_output.usb-Logitech_Inc_Logitech_H570e_Stereo_00000000-00.analog-stereo",
         "--rate",
         "24000",
         "--channels",
@@ -208,6 +301,96 @@ def test_subprocess_args_bind_explicit_target_nodes() -> None:
         "s16",
         "-",
     ]
+    # NB-2: stderr redirected to DEVNULL so no pipe FD leak or buffer deadlock can occur.
+    assert recorded_stderrs == [subprocess.DEVNULL, subprocess.DEVNULL]
+
+
+def test_play_stream_terminates_process_when_iterator_raises_mid_stream() -> None:
+    # NB-2: Iterator exception mid-stream must immediately terminate spawned pw-play process.
+    envs: list[dict[str, str]] = []
+    discovery = PipeWireDiscovery(
+        input_pattern="Logitech_H570e",
+        output_pattern="Logitech_H570e",
+        pactl_binary="/usr/bin/pactl",
+        runner=_make_pactl_runner(_SAMPLE_SOURCES, _SAMPLE_SINKS, envs),
+    )
+    spawned: list[subprocess.Popen[bytes]] = []
+
+    def _long_sink_popen(cmd: list[str], **kwargs: Any) -> subprocess.Popen[bytes]:
+        del cmd
+        proc = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(30)"],
+            stdin=kwargs.get("stdin"),
+            stdout=kwargs.get("stdout"),
+            stderr=kwargs.get("stderr"),
+        )
+        spawned.append(proc)
+        return proc
+
+    audio = PipeWireAudioIO(
+        discovery=discovery,
+        pw_play_binary="/usr/bin/pw-play",
+        popen_factory=_long_sink_popen,
+        flush_grace_ms=15.0,
+    )
+
+    def _failing_chunks() -> Any:
+        yield PcmChunk(data=b"\x01\x00" * 160, sample_rate=24000, channels=1)
+        raise RuntimeError("tts synthesis failure")
+
+    with pytest.raises(RuntimeError, match="tts synthesis failure"):
+        audio.play_stream(_failing_chunks())
+
+    assert len(spawned) == 1
+    assert spawned[0].poll() is not None
+
+
+def test_flush_terminates_active_capture_process() -> None:
+    # B-3: PipeWireAudioIO.flush() must also terminate any active pw-record capture process.
+    envs: list[dict[str, str]] = []
+    discovery = PipeWireDiscovery(
+        input_pattern="Logitech_H570e",
+        output_pattern="Logitech_H570e",
+        pactl_binary="/usr/bin/pactl",
+        runner=_make_pactl_runner(_SAMPLE_SOURCES, _SAMPLE_SINKS, envs),
+    )
+    spawned: list[subprocess.Popen[bytes]] = []
+    started = threading.Event()
+
+    def _long_capture_popen(cmd: list[str], **kwargs: Any) -> subprocess.Popen[bytes]:
+        del cmd
+        proc = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(30)"],
+            stdout=kwargs.get("stdout"),
+            stderr=kwargs.get("stderr"),
+        )
+        spawned.append(proc)
+        started.set()
+        return proc
+
+    audio = PipeWireAudioIO(
+        discovery=discovery,
+        pw_record_binary="/usr/bin/pw-record",
+        popen_factory=_long_capture_popen,
+        flush_grace_ms=15.0,
+    )
+
+    stop_ev = threading.Event()
+    capturer = threading.Thread(
+        target=lambda: audio.capture_16k(stop_ev, max_seconds=10.0),
+        daemon=True,
+    )
+    capturer.start()
+    assert started.wait(timeout=1.0) is True
+    time.sleep(0.03)
+
+    flush_ms = audio.flush()
+    capturer.join(timeout=1.0)
+
+    assert not capturer.is_alive()
+    assert len(spawned) == 1
+    assert spawned[0].poll() is not None
+    assert flush_ms < 100.0
 
 
 def test_flush_latency_under_50ms_on_live_subprocess() -> None:

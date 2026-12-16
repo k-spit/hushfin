@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from hushfin.audio.pipewire import (
+    AmbiguousTargetNodeError,
     PipeWireAudioIO,
     PipeWireDiscovery,
     PipeWireError,
@@ -11,6 +12,7 @@ from hushfin.audio.pipewire import (
 )
 
 __all__ = [
+    "AmbiguousTargetNodeError",
     "PipeWireAudioIO",
     "PipeWireDiscovery",
     "PipeWireError",

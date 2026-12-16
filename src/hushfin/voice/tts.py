@@ -104,7 +104,26 @@ class LocalOnnxTts:
         for sentence in sentences:
             if cancel_event is not None and cancel_event.is_set():
                 return
-            for audio_chunk in voice.synthesize(sentence):
+            try:
+                audio_iter = voice.synthesize(sentence)
+            except TypeError:
+                # Graceful compatibility fallback for older piper-tts 1.2.x stream API.
+                stream_raw = getattr(voice, "synthesize_stream_raw", None)
+                if stream_raw is None:
+                    raise
+                for raw_bytes in stream_raw(sentence):
+                    if cancel_event is not None and cancel_event.is_set():
+                        return
+                    yield PcmChunk(
+                        data=bytes(raw_bytes),
+                        sample_rate=self._sample_rate,
+                        channels=1,
+                        sample_width=2,
+                        text_segment=sentence,
+                    )
+                continue
+
+            for audio_chunk in audio_iter:
                 if cancel_event is not None and cancel_event.is_set():
                     return
                 pcm_bytes = bytes(audio_chunk.audio_int16_bytes)

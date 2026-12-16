@@ -10,6 +10,11 @@ from pathlib import Path
 
 from hushfin import __version__
 from hushfin.control.socket import ControlSocketServer
+from hushfin.security.redaction import is_mcp_cordon_available
+
+
+def _require_cordon() -> bool:
+    return os.environ.get("HUSHFIN_REQUIRE_CORDON", "").strip().lower() in ("1", "true", "yes")
 
 
 def _isolated_env(tmp_path: Path) -> dict[str, str]:
@@ -47,8 +52,12 @@ def test_cli_doctor_json_outputs_structured_report(tmp_path: Path) -> None:
     assert "pipewire" in data
     assert "orca" in data
     assert "security" in data
-    assert data["security"]["mcp_cordon_available"] is True
-    assert data["security"]["active_redaction_backend"] == "mcp-cordon"
+    if _require_cordon() or is_mcp_cordon_available():
+        assert data["security"]["mcp_cordon_available"] is True
+        assert data["security"]["active_redaction_backend"] == "mcp-cordon"
+    else:
+        assert data["security"]["mcp_cordon_available"] is False
+        assert data["security"]["active_redaction_backend"] == "builtin-fallback"
 
 
 def test_cli_listen_dry_run_once(tmp_path: Path, short_sock_dir: Path) -> None:
@@ -133,4 +142,7 @@ def test_cli_bench_mock_audio_writes_json_report(tmp_path: Path) -> None:
     assert data["runs"] == 3
     assert data["benchmarks"]["barge_in_stop_flush"]["passed"] is True
     assert data["benchmarks"]["redaction"]["passed"] is True
-    assert data["benchmarks"]["redaction"]["backend"] == "mcp-cordon"
+    expected_backend = (
+        "mcp-cordon" if (_require_cordon() or is_mcp_cordon_available()) else "builtin-fallback"
+    )
+    assert data["benchmarks"]["redaction"]["backend"] == expected_backend
