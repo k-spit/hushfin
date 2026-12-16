@@ -649,6 +649,7 @@ def _cmd_daemon(
         cli_path=config.orca_cli_path,
         bot_name=config.orca_bot_name,
         reply_timeout_s=config.orca_reply_timeout_s,
+        worktree=config.orca_bridge_worktree,
         redactor=redactor,
         audit_logger=audit,
     )

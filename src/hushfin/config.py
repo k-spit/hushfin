@@ -85,6 +85,7 @@ class HushfinConfig:
     orca_bot_name: str = DEFAULT_BOT_NAME
     orca_prompt_bridge: bool = False
     orca_reply_timeout_s: float = 90.0
+    orca_bridge_worktree: str | None = None
     max_capture_seconds: float = 120.0
     audio_cues: bool = True
     redact_dictation: bool = True
@@ -117,6 +118,8 @@ class HushfinConfig:
             min_val=1.0,
             max_val=600.0,
         )
+        if self.orca_bridge_worktree is not None:
+            _as_non_empty_str(self.orca_bridge_worktree, "orca_bridge_worktree")
         _as_bounded_float(
             self.max_capture_seconds,
             "max_capture_seconds",
@@ -246,6 +249,11 @@ def load_config(
         if "orca_reply_timeout_s" in section
         else 90.0
     )
+    orca_bridge_worktree: str | None = None
+    if "orca_bridge_worktree" in section and section["orca_bridge_worktree"] is not None:
+        orca_bridge_worktree = _as_non_empty_str(
+            section["orca_bridge_worktree"], "orca_bridge_worktree"
+        )
     max_capture_seconds = (
         _as_bounded_float(
             section["max_capture_seconds"],
@@ -320,6 +328,7 @@ def load_config(
         orca_bot_name=orca_bot_name,
         orca_prompt_bridge=orca_prompt_bridge,
         orca_reply_timeout_s=orca_reply_timeout_s,
+        orca_bridge_worktree=orca_bridge_worktree,
         max_capture_seconds=max_capture_seconds,
         audio_cues=audio_cues,
         redact_dictation=redact_dictation,

@@ -135,12 +135,28 @@ To opt in to direct NEXUS voice prompts over a dedicated Orca Run (`orchestratio
 default_language = "auto"        # "en", "de", or "auto"
 orca_prompt_bridge = false       # Opt-in: set true to forward general NEXUS prompts
 orca_reply_timeout_s = 90.0      # Range: 1.0 .. 600.0 seconds
+# orca_bridge_worktree = "path:/path/to/worktree"   # Optional: Orca workspace hosting the "Hushfin" tab
 max_capture_seconds = 120.0      # Range: 5.0 .. 600.0 seconds (bounded capture auto-stop)
 audio_cues = true                # Pure-stdlib 24 kHz audio state chimes
 redact_dictation = true          # Redact secrets via mcp-cordon before wl-copy
 audit_dictation_text = false     # Privacy default: log dictation metadata only (no text)
 desktop_notifications = false    # Opt-in best-effort notify-send on dictation copy
 ```
+
+##### The `Hushfin` terminal tab (bridge caller identity)
+
+Orca only accepts orchestration commands from a known terminal. A headless `hushfin daemon` (for example under `systemd --user`) has no `ORCA_TERMINAL_HANDLE`, so without an identity Orca fails the first call with `no_active_sender_terminal`. When `orca_prompt_bridge = true`, Hushfin therefore owns one dedicated terminal tab titled **`Hushfin`** in Orca and passes its handle as the caller identity on every bridge call (`run-create --from`, `send --from`, and `check --terminal … --run … --wait`). Replies from NEXUS land in the mailbox of that terminal's Run.
+
+- **Reuse, not tab pile-up:** on first use the bridge looks for an existing live terminal titled `Hushfin` (`orca-ide terminal list --json`) and reuses it, so daemon restarts do not create new tabs. Only if none exists it creates one with `orca-ide terminal create --title Hushfin --keep-open`. Leave the tab open; closing it is harmless, since Hushfin transparently recreates it once and rebuilds its Run (a prompt is never re-sent unless Orca explicitly rejected it before delivery).
+- **Orca must be running:** the bridge talks to the running Orca app through `orca-ide`. If Orca is not running, bridge prompts fail with a clear error; status queries and dictation are unaffected.
+- **Which workspace hosts the tab (`orca_bridge_worktree`):** Orca binds every terminal to a workspace. By default Hushfin asks for `active` (the workspace containing the daemon's working directory, which for a `systemd --user` service is your home directory). If your Orca has no workspace there, the bridge reports an error asking you to set `orca_bridge_worktree`. Pick any existing Orca workspace using a selector accepted by `orca-ide terminal create --worktree`:
+
+```toml
+# ~/.config/hushfin/config.toml
+orca_bridge_worktree = "path:/path/to/an/orca/workspace"   # or "name:<display name>", "branch:<branch>", "id:<repo-id>::<path>"
+```
+
+  List the available workspaces with `orca-ide worktree ps --json`. The value must be a non-empty string; omit the key to use the `active` default.
 
 #### `systemd --user` Service Setup
 

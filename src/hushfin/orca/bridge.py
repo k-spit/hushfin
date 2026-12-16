@@ -93,6 +93,49 @@ _STALE_RUN_MESSAGE_PHRASES: tuple[str, ...] = (
     "already ended",
 )
 
+BRIDGE_TERMINAL_TITLE = "Hushfin"
+DEFAULT_BRIDGE_WORKTREE_SELECTOR = "active"
+_TERMINAL_GONE_ERROR_CODES: frozenset[str] = frozenset(
+    {
+        "stable_pane_required",
+        "terminal_not_found",
+        "terminal_gone",
+        "terminal_closed",
+        "terminal_exited",
+        "terminal_expired",
+        "terminal_stale",
+        "unknown_terminal",
+        "invalid_terminal",
+        "handle_not_found",
+        "stale_terminal_handle",
+        "terminal_handle_stale",
+        "invalid_terminal_handle",
+    }
+)
+_TERMINAL_GONE_CODE_TOKENS: tuple[str, ...] = (
+    "not_found",
+    "missing",
+    "closed",
+    "unknown",
+    "expired",
+    "exited",
+    "invalid",
+    "stale",
+    "gone",
+)
+_TERMINAL_GONE_MESSAGE_PHRASES: tuple[str, ...] = (
+    "not found",
+    "does not exist",
+    "doesn't exist",
+    "no such",
+    "unknown",
+    "invalid",
+    "closed",
+    "exited",
+    "stale",
+    "no longer",
+)
+
 
 class OrcaBridgeError(OrcaAdapterError):
     """Base error for opt-in Orca NEXUS voice prompt forwarding."""
@@ -284,6 +327,31 @@ def _is_stale_run_error(exc: OrcaBridgeError) -> bool:
     if "run" in code and any(tok in code for tok in _STALE_RUN_CODE_TOKENS):
         return True
     if "run" in msg and any(phrase in msg for phrase in _STALE_RUN_MESSAGE_PHRASES):
+        return True
+    return False
+
+
+def _is_terminal_gone_error(exc: OrcaBridgeError) -> bool:
+    """Return True only when an Orca JSON error envelope says our terminal handle is unusable.
+
+    Such errors are explicit rejections (nothing was delivered), unlike timeouts or unparsable
+    output, which carry no error code and are never treated as "terminal gone".
+    """
+    if exc.error_code is None and exc.error_message is None:
+        return False
+    code = (exc.error_code or "").strip().lower()
+    msg = (exc.error_message or "").strip().lower()
+    if code in _TERMINAL_GONE_ERROR_CODES or "stable_pane" in code:
+        return True
+    if "no stable pane identity" in msg:
+        return True
+    if "terminal" in code and any(tok in code for tok in _TERMINAL_GONE_CODE_TOKENS):
+        return True
+    if (
+        "terminal" in msg
+        and "handle" in msg
+        and any(phrase in msg for phrase in _TERMINAL_GONE_MESSAGE_PHRASES)
+    ):
         return True
     return False
 
@@ -500,6 +568,7 @@ class OrcaVoiceBridge:
         runner: OrcaCommandRunner | None = None,
         popen_factory: PopenTextFactory | None = None,
         command_timeout_s: float = 10.0,
+        worktree: str | None = None,
     ) -> None:
         self._enabled = bool(enabled)
         self._configured_cli_path = cli_path
@@ -513,7 +582,11 @@ class OrcaVoiceBridge:
             popen_factory if popen_factory is not None else _default_popen_text
         )
         self._command_timeout_s = max(1.0, float(command_timeout_s))
+        configured_worktree = worktree.strip() if isinstance(worktree, str) else ""
+        self._configured_worktree: str | None = configured_worktree or None
 
+        self._terminal_lock = threading.Lock()
+        self._terminal_handle: str | None = None
         self._run_lock = threading.Lock()
         self._run_id: str | None = None
         self._wait_lock = threading.Lock()
@@ -531,6 +604,11 @@ class OrcaVoiceBridge:
     def run_id(self) -> str | None:
         with self._run_lock:
             return self._run_id
+
+    @property
+    def terminal_handle(self) -> str | None:
+        with self._terminal_lock:
+            return self._terminal_handle
 
     def resolve_binary(self) -> str:
         """Resolve `orca-ide` using the exact `/usr/bin/orca` screen-reader guard."""
@@ -598,32 +676,156 @@ class OrcaVoiceBridge:
             raise OrcaBridgeError("Unexpected Orca envelope: `result` must be an object.")
         return result
 
-    def _create_run(self, binary: str) -> str:
+    # ------------------------------------------------------------------
+    # Terminal identity: Orca needs a stable caller terminal for every orchestration command.
+    # A headless daemon has no ORCA_TERMINAL_HANDLE, so we own a dedicated "Hushfin" terminal tab.
+    # ------------------------------------------------------------------
+
+    def _worktree_selector(self) -> str:
+        return self._configured_worktree or DEFAULT_BRIDGE_WORKTREE_SELECTOR
+
+    def _worktree_error(
+        self, detail: str, *, cause: OrcaBridgeError | None = None
+    ) -> OrcaBridgeError:
+        selector = self._worktree_selector()
+        origin = "configured" if self._configured_worktree else "default"
+        detail = detail.strip()
+        if not detail.endswith((".", "!", "?")):
+            detail += "."
+        return OrcaBridgeError(
+            f"Could not create the {BRIDGE_TERMINAL_TITLE!r} terminal tab in Orca for the "
+            f"{origin} worktree selector {selector!r}: {detail} "
+            "Set `orca_bridge_worktree` in config.toml to a workspace Orca knows "
+            '(for example "path:/path/to/worktree" or "name:<display name>"; list them with '
+            "`orca-ide worktree ps --json`) and make sure Orca is running.",
+            error_code=cause.error_code if cause is not None else None,
+            error_message=cause.error_message if cause is not None else None,
+        )
+
+    def _find_existing_terminal(self, binary: str, *, exclude: str | None) -> str | None:
+        result = self._run_json_command([binary, "terminal", "list", "--json"])
+        terminals = result.get("terminals")
+        if not isinstance(terminals, list):
+            raise OrcaBridgeError("Unexpected Orca `terminal list` envelope: no `terminals` list.")
+        for entry in terminals:
+            if not isinstance(entry, dict):
+                continue
+            title = entry.get("title")
+            handle = entry.get("handle")
+            if title != BRIDGE_TERMINAL_TITLE or not isinstance(handle, str) or not handle.strip():
+                continue
+            if exclude is not None and handle == exclude:
+                continue
+            if entry.get("verdict", "live") != "live":
+                continue
+            if entry.get("connected", True) is False or entry.get("writable", True) is False:
+                continue
+            if "worktreeId" in entry and not entry.get("worktreeId"):
+                # Background handle without a worktree: Orca rejects it as a caller identity.
+                continue
+            return handle.strip()
+        return None
+
+    def _create_terminal(self, binary: str) -> str:
+        cmd = [
+            binary,
+            "terminal",
+            "create",
+            "--title",
+            BRIDGE_TERMINAL_TITLE,
+            "--worktree",
+            self._worktree_selector(),
+            "--keep-open",
+            "--json",
+        ]
+        try:
+            result = self._run_json_command(cmd)
+        except OrcaBridgeError as exc:
+            if exc.error_code is None:
+                raise
+            raise self._worktree_error(str(exc), cause=exc) from exc
+        terminal = result.get("terminal")
+        info = terminal if isinstance(terminal, dict) else result
+        handle_raw = info.get("handle")
+        handle = handle_raw.strip() if isinstance(handle_raw, str) else ""
+        if not handle:
+            raise OrcaBridgeError("Orca `terminal create` did not return a terminal `handle`.")
+        if "worktreeId" in info and not info.get("worktreeId"):
+            # Without a worktree Orca issues an unusable background handle; discard it.
+            try:
+                self._run_json_command(
+                    [binary, "terminal", "close", "--terminal", handle, "--json"]
+                )
+            except OrcaBridgeError:
+                pass
+            raise self._worktree_error("Orca did not bind the new terminal to a worktree.")
+        return handle
+
+    def _ensure_terminal_handle(self, binary: str, *, force_new: bool = False) -> str:
+        """Return the stable `Hushfin` terminal handle, reusing a live titled tab when possible."""
+        with self._terminal_lock:
+            if not force_new and self._terminal_handle:
+                return self._terminal_handle
+            stale = self._terminal_handle if force_new else None
+            handle = self._find_existing_terminal(binary, exclude=stale)
+            if handle is None:
+                handle = self._create_terminal(binary)
+            changed = handle != self._terminal_handle
+            self._terminal_handle = handle
+        if changed:
+            # A Run belongs to the terminal that created it; never reuse it across identities.
+            with self._run_lock:
+                self._run_id = None
+        return handle
+
+    def _invalidate_identity(self) -> None:
+        with self._terminal_lock:
+            self._terminal_handle = None
+        with self._run_lock:
+            self._run_id = None
+
+    def _create_run(self, binary: str, handle: str) -> str:
         cmd = [
             binary,
             "orchestration",
             "run-create",
+            "--from",
+            handle,
             "--objective",
             "Hushfin Voice Session",
             "--json",
         ]
         result = self._run_json_command(cmd)
-        run_id_raw = result.get("run_id") or result.get("id")
-        if not run_id_raw and isinstance(result.get("run"), dict):
-            run_id_raw = result["run"].get("id") or result["run"].get("run_id")
+        run_obj = result.get("run")
+        run_id_raw = result.get("run_id") or result.get("runId") or result.get("id")
+        if not run_id_raw and isinstance(run_obj, dict):
+            run_id_raw = run_obj.get("id") or run_obj.get("run_id") or run_obj.get("runId")
         run_id = str(run_id_raw).strip() if run_id_raw else ""
         if not run_id:
             raise OrcaBridgeError("Orca `run-create` did not return a `run_id`.")
         return run_id
 
-    def _ensure_run_id(self, binary: str, *, force_new: bool = False) -> str:
+    def _ensure_run_id(self, binary: str, handle: str, *, force_new: bool = False) -> str:
         with self._run_lock:
             if not force_new and self._run_id:
                 return self._run_id
-        new_id = self._create_run(binary)
+        new_id = self._create_run(binary, handle)
         with self._run_lock:
             self._run_id = new_id
             return new_id
+
+    def _acquire_identity_and_run(self, binary: str) -> tuple[str, str, bool]:
+        """Return `(handle, run_id, run_was_cached)`; retries once if the terminal is gone."""
+        handle = self._ensure_terminal_handle(binary)
+        had_cached_run = self.run_id is not None
+        try:
+            return handle, self._ensure_run_id(binary, handle), had_cached_run
+        except OrcaBridgeError as exc:
+            if not _is_terminal_gone_error(exc):
+                raise
+        # `run-create` was explicitly rejected (nothing sent): recreate the terminal once.
+        handle = self._ensure_terminal_handle(binary, force_new=True)
+        return handle, self._ensure_run_id(binary, handle, force_new=True), False
 
     @staticmethod
     def _write_private_body_file(redacted_text: str) -> tuple[Path, Path]:
@@ -659,11 +861,15 @@ class OrcaVoiceBridge:
             pass
         shutil.rmtree(temp_dir, ignore_errors=True)
 
-    def _send_to_run(self, binary: str, run_id: str, body_path: Path) -> dict[str, Any]:
+    def _send_to_run(
+        self, binary: str, run_id: str, handle: str, body_path: Path
+    ) -> dict[str, Any]:
         cmd = [
             binary,
             "orchestration",
             "send",
+            "--from",
+            handle,
             "--to",
             f"bot:{self._bot_name}",
             "--run",
@@ -682,6 +888,7 @@ class OrcaVoiceBridge:
         self,
         binary: str,
         run_id: str,
+        handle: str,
         *,
         cancel_event: threading.Event | None,
     ) -> dict[str, Any]:
@@ -693,6 +900,8 @@ class OrcaVoiceBridge:
             binary,
             "orchestration",
             "check",
+            "--terminal",
+            handle,
             "--run",
             run_id,
             "--wait",
@@ -822,8 +1031,7 @@ class OrcaVoiceBridge:
         if not safe_prompt:
             raise OrcaBridgeError("Cannot send an empty prompt to Orca.")
 
-        had_cached_run = self.run_id is not None
-        run_id = self._ensure_run_id(binary)
+        handle, run_id, had_cached_run = self._acquire_identity_and_run(binary)
 
         if cancel_event is not None and cancel_event.is_set():
             raise OrcaBridgeCancelledError("Orca bridge cancelled before send.")
@@ -831,20 +1039,35 @@ class OrcaVoiceBridge:
         temp_dir, body_path = self._write_private_body_file(safe_prompt)
         try:
             try:
-                self._send_to_run(binary, run_id, body_path)
+                self._send_to_run(binary, run_id, handle, body_path)
             except OrcaBridgeError as exc:
-                if not had_cached_run or not _is_stale_run_error(exc):
+                if _is_terminal_gone_error(exc):
+                    # Orca explicitly rejected our caller identity (nothing delivered): recreate
+                    # the terminal and its Run once, then resend exactly once.
+                    handle = self._ensure_terminal_handle(binary, force_new=True)
+                    run_id = self._ensure_run_id(binary, handle, force_new=True)
+                    self._send_to_run(binary, run_id, handle, body_path)
+                elif had_cached_run and _is_stale_run_error(exc):
+                    # Cached Run was explicitly reported missing/closed/unknown; recreate once.
+                    run_id = self._ensure_run_id(binary, handle, force_new=True)
+                    self._send_to_run(binary, run_id, handle, body_path)
+                else:
                     raise
-                # Cached Run was explicitly reported missing/closed/unknown; recreate once.
-                run_id = self._ensure_run_id(binary, force_new=True)
-                self._send_to_run(binary, run_id, body_path)
         finally:
             self._cleanup_private_body_file(temp_dir, body_path)
 
         if cancel_event is not None and cancel_event.is_set():
             raise OrcaBridgeCancelledError("Orca bridge cancelled after send.")
 
-        check_result = self._wait_for_reply(binary, run_id, cancel_event=cancel_event)
+        try:
+            check_result = self._wait_for_reply(
+                binary, run_id, handle, cancel_event=cancel_event
+            )
+        except OrcaBridgeError as exc:
+            if _is_terminal_gone_error(exc):
+                # The prompt may already be delivered: never resend; rebuild identity next time.
+                self._invalidate_identity()
+            raise
         extracted = _extract_reply_from_check_result(check_result, bot_name=self._bot_name)
         if not extracted:
             raise OrcaBridgeTimeoutError(

@@ -8,6 +8,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -41,6 +42,106 @@ def _make_fake_orca_ide(directory: Path, name: str = "orca-ide") -> Path:
     exe.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
     exe.chmod(0o755)
     return exe
+
+
+HANDLE_A = "term_aaaaaaaa-0000-4000-8000-000000000001"
+HANDLE_B = "term_bbbbbbbb-0000-4000-8000-000000000002"
+
+
+def _ok(cmd: list[str], result: dict[str, object]) -> subprocess.CompletedProcess[str]:
+    stdout = json.dumps({"ok": True, "result": result})
+    return subprocess.CompletedProcess(cmd, 0, stdout=stdout, stderr="")
+
+
+def _err(cmd: list[str], code: str, message: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.CompletedProcess(
+        cmd,
+        1,
+        stdout=json.dumps({"ok": False, "error": {"code": code, "message": message}}),
+        stderr="",
+    )
+
+
+def _terminal_entry(
+    handle: str,
+    *,
+    title: str = "Hushfin",
+    verdict: str = "live",
+    worktree_id: str = "repo::/work/tree",
+) -> dict[str, object]:
+    return {
+        "handle": handle,
+        "title": title,
+        "verdict": verdict,
+        "connected": verdict == "live",
+        "writable": verdict == "live",
+        "worktreeId": worktree_id,
+    }
+
+
+class FakeOrcaTerminals:
+    """Mocked `orca-ide terminal list/create/close` backend (no live Orca)."""
+
+    def __init__(
+        self,
+        existing: list[dict[str, object]] | None = None,
+        *,
+        create_handles: tuple[str, ...] = (HANDLE_A, HANDLE_B),
+        create_error: tuple[str, str] | None = None,
+        create_worktree_id: str = "repo::/work/tree",
+    ) -> None:
+        self.terminals: list[dict[str, object]] = list(existing or [])
+        self._create_handles = list(create_handles)
+        self.create_error = create_error
+        self.create_worktree_id = create_worktree_id
+        self.list_calls: list[list[str]] = []
+        self.create_calls: list[list[str]] = []
+        self.close_calls: list[list[str]] = []
+
+    def handle(self, cmd: list[str]) -> subprocess.CompletedProcess[str] | None:
+        if cmd[1] != "terminal":
+            return None
+        if cmd[2] == "list":
+            self.list_calls.append(cmd)
+            return _ok(cmd, {"terminals": list(self.terminals)})
+        if cmd[2] == "create":
+            self.create_calls.append(cmd)
+            if self.create_error is not None:
+                return _err(cmd, *self.create_error)
+            handle = self._create_handles.pop(0)
+            self.terminals.append(
+                _terminal_entry(handle, worktree_id=self.create_worktree_id)
+            )
+            return _ok(
+                cmd,
+                {
+                    "terminal": {
+                        "handle": handle,
+                        "title": cmd[cmd.index("--title") + 1],
+                        "worktreeId": self.create_worktree_id,
+                    }
+                },
+            )
+        if cmd[2] == "close":
+            self.close_calls.append(cmd)
+            return _ok(cmd, {"close": {"handle": cmd[cmd.index("--terminal") + 1]}})
+        raise AssertionError(f"Unexpected terminal command: {cmd}")
+
+    def wrap(
+        self,
+        runner: Callable[[list[str], float], subprocess.CompletedProcess[str]],
+    ) -> Callable[[list[str], float], subprocess.CompletedProcess[str]]:
+        def _wrapped(cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+            handled = self.handle(cmd)
+            return handled if handled is not None else runner(cmd, timeout)
+
+        return _wrapped
+
+
+def _with_terminals(
+    runner: Callable[[list[str], float], subprocess.CompletedProcess[str]],
+) -> Callable[[list[str], float], subprocess.CompletedProcess[str]]:
+    return FakeOrcaTerminals().wrap(runner)
 
 
 # ---------------------------------------------------------------------------
@@ -247,6 +348,7 @@ def test_bridge_full_lifecycle_redacted_body_file_permissions_keepalive_and_clea
         del timeout
         assert cmd[0] == str(fake_bin)
         if cmd[1:3] == ["orchestration", "run-create"]:
+            assert cmd[cmd.index("--from") + 1] == HANDLE_A
             assert "--objective" in cmd
             assert "Hushfin Voice Session" in cmd
             assert "--json" in cmd
@@ -259,6 +361,7 @@ def test_bridge_full_lifecycle_redacted_body_file_permissions_keepalive_and_clea
             )
         if cmd[1:3] == ["orchestration", "send"]:
             assert "--to" in cmd and "bot:NEXUS" in cmd
+            assert cmd[cmd.index("--from") + 1] == HANDLE_A
             assert "--type" in cmd and "question" in cmd
             body_idx = cmd.index("--body-file") + 1
             body_path = Path(cmd[body_idx])
@@ -290,6 +393,8 @@ def test_bridge_full_lifecycle_redacted_body_file_permissions_keepalive_and_clea
 
     def _mock_popen(cmd: list[str]) -> subprocess.Popen[str]:
         assert cmd[1:3] == ["orchestration", "check"]
+        assert cmd[cmd.index("--terminal") + 1] == HANDLE_A
+        assert "--run" in cmd
         assert "--wait" in cmd
         assert "--timeout-ms" in cmd
         assert "--json" in cmd
@@ -329,7 +434,7 @@ def test_bridge_full_lifecycle_redacted_body_file_permissions_keepalive_and_clea
         reply_timeout_s=15.0,
         redactor=redactor,
         audit_logger=audit,
-        runner=_mock_runner,
+        runner=_with_terminals(_mock_runner),
         popen_factory=_mock_popen,
     )
 
@@ -398,7 +503,7 @@ def test_bridge_body_file_cleaned_up_on_send_error(tmp_path: Path) -> None:
             )
         raise AssertionError(cmd)
 
-    bridge = OrcaVoiceBridge(enabled=True, cli_path=str(fake_bin), runner=_runner)
+    bridge = OrcaVoiceBridge(enabled=True, cli_path=str(fake_bin), runner=_with_terminals(_runner))
     with pytest.raises(OrcaBridgeError, match="FAIL"):
         bridge.send_prompt("Trigger send failure")
 
@@ -440,7 +545,7 @@ def test_bridge_immediate_cooperative_cancellation_terminates_wait_subprocess(
         enabled=True,
         cli_path=str(fake_bin),
         reply_timeout_s=30.0,
-        runner=_runner,
+        runner=_with_terminals(_runner),
         popen_factory=_slow_popen,
     )
 
@@ -497,7 +602,7 @@ def test_bridge_timeout_when_check_returns_empty_messages(tmp_path: Path) -> Non
         enabled=True,
         cli_path=str(fake_bin),
         reply_timeout_s=5.0,
-        runner=_runner,
+        runner=_with_terminals(_runner),
         popen_factory=_empty_check_popen,
     )
     with pytest.raises(OrcaBridgeTimeoutError, match="No reply message"):
@@ -811,7 +916,7 @@ def test_bridge_spoken_cap_and_full_reply_in_audit_only(tmp_path: Path) -> None:
         bot_name="NEXUS",
         redactor=redactor,
         audit_logger=audit,
-        runner=_runner,
+        runner=_with_terminals(_runner),
         popen_factory=_popen,
     )
 
@@ -936,7 +1041,7 @@ def test_bridge_no_duplicate_resend_on_non_stale_errors(tmp_path: Path) -> None:
     bridge = OrcaVoiceBridge(
         enabled=True,
         cli_path=str(fake_bin),
-        runner=_runner,
+        runner=_with_terminals(_runner),
         popen_factory=_popen,
     )
 
@@ -1046,3 +1151,335 @@ def test_wayland_clipboard_default_runner_captures_redacted_stderr_without_hangi
     assert secret not in err_text
     assert "[REDACTED:" in err_text
     assert len(err_text) < 5000
+
+
+# ---------------------------------------------------------------------------
+# 3. Bridge terminal identity (`--from` / `--terminal`, "Hushfin" terminal tab)
+# ---------------------------------------------------------------------------
+
+
+class _BridgeHarness:
+    """Mocked runner + popen recording every Orca command the bridge issues."""
+
+    def __init__(
+        self,
+        tmp_path: Path,
+        terminals: FakeOrcaTerminals,
+        *,
+        worktree: str | None = None,
+    ) -> None:
+        self.fake_bin = _make_fake_orca_ide(tmp_path / "bin")
+        self.terminals = terminals
+        self.run_creates: list[list[str]] = []
+        self.sends: list[list[str]] = []
+        self.checks: list[list[str]] = []
+        # Per-call overrides: callables returning a CompletedProcess or None for "ok".
+        self.run_create_hook: Callable[[list[str]], subprocess.CompletedProcess[str] | None] = (
+            lambda cmd: None
+        )
+        self.send_hook: Callable[[list[str]], subprocess.CompletedProcess[str] | None] = (
+            lambda cmd: None
+        )
+        self.check_payload: dict[str, object] = {
+            "ok": True,
+            "result": {
+                "messages": [
+                    {
+                        "id": "m1",
+                        "type": "reply",
+                        "from": "bot:NEXUS",
+                        "subject": "Re",
+                        "body": "All good.",
+                        "payload": {},
+                    }
+                ]
+            },
+        }
+        self.bridge = OrcaVoiceBridge(
+            enabled=True,
+            cli_path=str(self.fake_bin),
+            runner=terminals.wrap(self._runner),
+            popen_factory=self._popen,
+            worktree=worktree,
+        )
+
+    def _runner(self, cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+        del timeout
+        if cmd[1:3] == ["orchestration", "run-create"]:
+            self.run_creates.append(cmd)
+            hooked = self.run_create_hook(cmd)
+            if hooked is not None:
+                return hooked
+            # Real Orca returns camelCase `runId`.
+            return _ok(cmd, {"runId": f"run_{len(self.run_creates)}", "objective": "x"})
+        if cmd[1:3] == ["orchestration", "send"]:
+            self.sends.append(cmd)
+            hooked = self.send_hook(cmd)
+            if hooked is not None:
+                return hooked
+            return _ok(cmd, {"sent": True})
+        raise AssertionError(f"Unexpected cmd: {cmd}")
+
+    def _popen(self, cmd: list[str]) -> subprocess.Popen[str]:
+        self.checks.append(cmd)
+        payload = json.dumps(self.check_payload)
+        return subprocess.Popen(
+            [sys.executable, "-c", f"print({payload!r})"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+
+
+def _flag(cmd: list[str], name: str) -> str:
+    return cmd[cmd.index(name) + 1]
+
+
+def test_bridge_creates_hushfin_terminal_once_and_passes_identity_everywhere(
+    tmp_path: Path,
+) -> None:
+    terminals = FakeOrcaTerminals()
+    h = _BridgeHarness(tmp_path, terminals)
+
+    first = h.bridge.send_prompt("First prompt")
+    second = h.bridge.send_prompt("Second prompt")
+
+    assert first.run_id == "run_1" and second.run_id == "run_1"
+    assert len(terminals.create_calls) == 1
+    assert len(terminals.list_calls) == 1
+    create_cmd = terminals.create_calls[0]
+    assert _flag(create_cmd, "--title") == "Hushfin"
+    assert "--keep-open" in create_cmd and "--json" in create_cmd
+    assert _flag(create_cmd, "--worktree") == "active"
+    assert h.bridge.terminal_handle == HANDLE_A
+
+    assert len(h.run_creates) == 1
+    assert _flag(h.run_creates[0], "--from") == HANDLE_A
+    assert len(h.sends) == 2
+    for send_cmd in h.sends:
+        assert _flag(send_cmd, "--from") == HANDLE_A
+        assert _flag(send_cmd, "--to") == "bot:NEXUS"
+        assert _flag(send_cmd, "--run") == "run_1"
+    assert len(h.checks) == 2
+    for check_cmd in h.checks:
+        assert _flag(check_cmd, "--terminal") == HANDLE_A
+        assert _flag(check_cmd, "--run") == "run_1"
+        assert "--wait" in check_cmd
+
+
+def test_bridge_reuses_existing_live_hushfin_terminal_without_creating(tmp_path: Path) -> None:
+    terminals = FakeOrcaTerminals(
+        existing=[
+            _terminal_entry("term_other", title="Some Agent"),
+            _terminal_entry("term_dead", verdict="exited"),
+            _terminal_entry("term_background", worktree_id=""),
+            _terminal_entry(HANDLE_B),
+        ]
+    )
+    h = _BridgeHarness(tmp_path, terminals)
+
+    h.bridge.send_prompt("Hello")
+
+    assert terminals.create_calls == []
+    assert h.bridge.terminal_handle == HANDLE_B
+    assert _flag(h.run_creates[0], "--from") == HANDLE_B
+    assert _flag(h.sends[0], "--from") == HANDLE_B
+    assert _flag(h.checks[0], "--terminal") == HANDLE_B
+
+    # A restarted daemon (fresh bridge) reuses the same tab instead of piling up new ones.
+    h2 = _BridgeHarness(tmp_path / "second", terminals)
+    h2.bridge.send_prompt("Hello again")
+    assert terminals.create_calls == []
+    assert h2.bridge.terminal_handle == HANDLE_B
+
+
+def test_bridge_uses_configured_worktree_selector_for_terminal_create(tmp_path: Path) -> None:
+    terminals = FakeOrcaTerminals()
+    h = _BridgeHarness(tmp_path, terminals, worktree="  path:/work/tree  ")
+    h.bridge.send_prompt("Hello")
+    assert _flag(terminals.create_calls[0], "--worktree") == "path:/work/tree"
+
+
+def test_bridge_recreates_terminal_once_when_send_reports_terminal_gone(tmp_path: Path) -> None:
+    terminals = FakeOrcaTerminals()
+    h = _BridgeHarness(tmp_path, terminals)
+    h.bridge.send_prompt("Prime")
+    assert h.bridge.terminal_handle == HANDLE_A
+
+    # Orca now rejects the cached identity before delivering anything.
+    terminals.terminals.clear()
+    gone_once = [True]
+
+    def _send_hook(cmd: list[str]) -> subprocess.CompletedProcess[str] | None:
+        if _flag(cmd, "--from") == HANDLE_A and gone_once:
+            gone_once.clear()
+            return _err(
+                cmd,
+                "stable_pane_required",
+                "The coordinator terminal has no stable pane identity.",
+            )
+        return None
+
+    h.send_hook = _send_hook
+    reply = h.bridge.send_prompt("After terminal closed")
+
+    assert len(terminals.create_calls) == 2
+    assert h.bridge.terminal_handle == HANDLE_B
+    # prime send + rejected send + exactly one retry on the fresh identity and fresh Run.
+    assert [_flag(c, "--from") for c in h.sends] == [HANDLE_A, HANDLE_A, HANDLE_B]
+    assert [_flag(c, "--from") for c in h.run_creates] == [HANDLE_A, HANDLE_B]
+    assert reply.run_id == "run_2"
+    assert _flag(h.sends[-1], "--run") == "run_2"
+    assert _flag(h.checks[-1], "--terminal") == HANDLE_B
+
+
+def test_bridge_recreates_terminal_once_when_run_create_reports_terminal_gone(
+    tmp_path: Path,
+) -> None:
+    terminals = FakeOrcaTerminals(
+        existing=[_terminal_entry(HANDLE_A)], create_handles=(HANDLE_B,)
+    )
+    h = _BridgeHarness(tmp_path, terminals)
+    rejected = [True]
+
+    def _run_create_hook(cmd: list[str]) -> subprocess.CompletedProcess[str] | None:
+        if _flag(cmd, "--from") == HANDLE_A and rejected:
+            rejected.clear()
+            return _err(cmd, "stable_pane_required", "no stable pane identity")
+        return None
+
+    h.run_create_hook = _run_create_hook
+    # The stale titled tab is still listed as live, so the retry must skip it and create a new one.
+    reply = h.bridge.send_prompt("Hello")
+
+    assert len(terminals.create_calls) == 1
+    assert [_flag(c, "--from") for c in h.run_creates] == [HANDLE_A, HANDLE_B]
+    assert [_flag(c, "--from") for c in h.sends] == [HANDLE_B]
+    assert reply.run_id == "run_2"
+
+
+def test_bridge_terminal_gone_retry_is_bounded_to_one_resend(tmp_path: Path) -> None:
+    terminals = FakeOrcaTerminals(create_handles=(HANDLE_A, HANDLE_B, "term_never"))
+    h = _BridgeHarness(tmp_path, terminals)
+
+    def _always_gone(cmd: list[str]) -> subprocess.CompletedProcess[str] | None:
+        return _err(cmd, "stable_pane_required", "no stable pane identity")
+
+    h.send_hook = _always_gone
+    with pytest.raises(OrcaBridgeError, match="stable_pane_required"):
+        h.bridge.send_prompt("Never delivered")
+
+    assert len(h.sends) == 2
+    assert len(terminals.create_calls) == 2
+    assert h.checks == []
+
+
+def test_bridge_never_resends_after_ambiguous_send_failure_with_identity(
+    tmp_path: Path,
+) -> None:
+    terminals = FakeOrcaTerminals()
+    h = _BridgeHarness(tmp_path, terminals)
+    h.bridge.send_prompt("Prime")
+    assert len(h.sends) == 1
+
+    def _timeout(cmd: list[str]) -> subprocess.CompletedProcess[str] | None:
+        raise subprocess.TimeoutExpired(cmd=cmd, timeout=10.0)
+
+    def _garbage(cmd: list[str]) -> subprocess.CompletedProcess[str] | None:
+        return subprocess.CompletedProcess(cmd, 0, stdout="<<<not json>>>", stderr="")
+
+    def _internal(cmd: list[str]) -> subprocess.CompletedProcess[str] | None:
+        return _err(cmd, "INTERNAL_ERROR", "upstream")
+
+    def _no_sender(cmd: list[str]) -> subprocess.CompletedProcess[str] | None:
+        return _err(cmd, "no_active_sender_terminal", "Could not determine the calling terminal")
+
+    expected_sends = 1
+    for hook in (_timeout, _garbage, _internal, _no_sender):
+        h.send_hook = hook
+        with pytest.raises(OrcaBridgeError):
+            h.bridge.send_prompt("Ambiguous")
+        expected_sends += 1
+        assert len(h.sends) == expected_sends
+    assert len(terminals.create_calls) == 1
+    assert len(h.run_creates) == 1
+    assert h.bridge.terminal_handle == HANDLE_A
+
+
+def test_bridge_terminal_gone_during_wait_never_resends_and_rebuilds_identity_next_time(
+    tmp_path: Path,
+) -> None:
+    terminals = FakeOrcaTerminals()
+    h = _BridgeHarness(tmp_path, terminals)
+    good_payload = h.check_payload
+    h.check_payload = {
+        "ok": False,
+        "error": {"code": "stable_pane_required", "message": "no stable pane identity"},
+    }
+    with pytest.raises(OrcaBridgeError, match="stable_pane_required"):
+        h.bridge.send_prompt("Delivered but wait failed")
+    assert len(h.sends) == 1
+    assert h.bridge.terminal_handle is None
+    assert h.bridge.run_id is None
+
+    h.check_payload = good_payload
+    reply = h.bridge.send_prompt("Next prompt")
+    assert reply.raw_reply == "All good."
+    assert len(h.sends) == 2
+    assert len(h.run_creates) == 2
+
+
+def test_bridge_unresolvable_worktree_gives_actionable_error_and_sends_nothing(
+    tmp_path: Path,
+) -> None:
+    terminals = FakeOrcaTerminals(
+        create_error=(
+            "selector_not_found",
+            "No Orca workspace contains the current directory: /",
+        )
+    )
+    h = _BridgeHarness(tmp_path, terminals)
+    with pytest.raises(OrcaBridgeError) as exc_info:
+        h.bridge.send_prompt("Hello")
+    text = str(exc_info.value)
+    assert "orca_bridge_worktree" in text
+    assert "'active'" in text and "default" in text
+    assert "selector_not_found" in text
+    assert "Orca is running" in text
+    assert h.run_creates == [] and h.sends == [] and h.checks == []
+    assert h.bridge.terminal_handle is None
+
+    configured = _BridgeHarness(tmp_path / "cfg", terminals, worktree="name:missing")
+    with pytest.raises(OrcaBridgeError, match="configured worktree selector 'name:missing'"):
+        configured.bridge.send_prompt("Hello")
+
+
+def test_bridge_discards_terminal_that_orca_did_not_bind_to_a_worktree(tmp_path: Path) -> None:
+    terminals = FakeOrcaTerminals(create_worktree_id="")
+    h = _BridgeHarness(tmp_path, terminals)
+    with pytest.raises(OrcaBridgeError, match="orca_bridge_worktree"):
+        h.bridge.send_prompt("Hello")
+    assert len(terminals.close_calls) == 1
+    assert _flag(terminals.close_calls[0], "--terminal") == HANDLE_A
+    assert h.run_creates == []
+
+
+def test_terminal_gone_error_classifier_is_precise() -> None:
+    from hushfin.orca.bridge import _is_stale_run_error, _is_terminal_gone_error
+
+    def _e(code: str | None, msg: str | None) -> OrcaBridgeError:
+        return OrcaBridgeError("x", error_code=code, error_message=msg)
+
+    assert _is_terminal_gone_error(_e("stable_pane_required", "anything"))
+    assert _is_terminal_gone_error(_e("terminal_not_found", "x"))
+    assert _is_terminal_gone_error(_e("terminal_handle_stale", "terminal_handle_stale"))
+    assert _is_terminal_gone_error(_e("error", "The terminal handle is no longer valid"))
+    assert _is_terminal_gone_error(_e("x", "coordinator has no stable pane identity"))
+    # Not terminal-gone: missing identity, run errors, transport/parse failures, plain errors.
+    assert not _is_terminal_gone_error(_e("no_active_sender_terminal", "Could not determine"))
+    assert not _is_terminal_gone_error(_e("RUN_NOT_FOUND", "Run run_1 does not exist"))
+    assert not _is_terminal_gone_error(_e("INTERNAL_ERROR", "upstream"))
+    assert not _is_terminal_gone_error(_e(None, None))
+    assert not _is_terminal_gone_error(OrcaBridgeError("Failed executing Orca bridge command"))
+    # And a terminal-gone envelope is never mistaken for a stale Run.
+    assert not _is_stale_run_error(_e("stable_pane_required", "no stable pane identity"))

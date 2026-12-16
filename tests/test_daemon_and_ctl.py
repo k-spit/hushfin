@@ -827,6 +827,7 @@ def test_config_m2_fields_defaults_overrides_and_validation(tmp_path: Path) -> N
     assert defaults.default_language == "auto"
     assert defaults.orca_prompt_bridge is False
     assert defaults.orca_reply_timeout_s == pytest.approx(90.0)
+    assert defaults.orca_bridge_worktree is None
     assert defaults.max_capture_seconds == pytest.approx(120.0)
     assert defaults.audio_cues is True
     assert defaults.redact_dictation is True
@@ -839,6 +840,7 @@ def test_config_m2_fields_defaults_overrides_and_validation(tmp_path: Path) -> N
         'default_language = "de"\n'
         "orca_prompt_bridge = true\n"
         "orca_reply_timeout_s = 45.5\n"
+        'orca_bridge_worktree = "  path:/work/tree  "\n'
         "max_capture_seconds = 60\n"
         "audio_cues = false\n"
         "redact_dictation = false\n"
@@ -850,6 +852,7 @@ def test_config_m2_fields_defaults_overrides_and_validation(tmp_path: Path) -> N
     assert loaded.default_language == "de"
     assert loaded.orca_prompt_bridge is True
     assert loaded.orca_reply_timeout_s == pytest.approx(45.5)
+    assert loaded.orca_bridge_worktree == "path:/work/tree"
     assert loaded.max_capture_seconds == pytest.approx(60.0)
     assert loaded.audio_cues is False
     assert loaded.redact_dictation is False
@@ -864,6 +867,10 @@ def test_config_m2_fields_defaults_overrides_and_validation(tmp_path: Path) -> N
         "orca_reply_timeout_s = nan\n",
         "orca_reply_timeout_s = inf\n",
         "orca_reply_timeout_s = true\n",
+        'orca_bridge_worktree = ""\n',
+        'orca_bridge_worktree = "   "\n',
+        "orca_bridge_worktree = 7\n",
+        "orca_bridge_worktree = true\n",
         "max_capture_seconds = 4.9\n",
         "max_capture_seconds = 601.0\n",
         "max_capture_seconds = nan\n",
@@ -882,6 +889,10 @@ def test_config_m2_fields_defaults_overrides_and_validation(tmp_path: Path) -> N
     # Direct dataclass construction also enforces bounds & finiteness.
     with pytest.raises(ValueError, match="orca_reply_timeout_s"):
         HushfinConfig(orca_reply_timeout_s=float("nan"))
+    with pytest.raises(ValueError, match="orca_bridge_worktree"):
+        HushfinConfig(orca_bridge_worktree="  ")
+    with pytest.raises(ValueError, match="orca_bridge_worktree"):
+        HushfinConfig(orca_bridge_worktree=5)  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="max_capture_seconds"):
         HushfinConfig(max_capture_seconds=2.0)
     with pytest.raises(ValueError, match="audit_dictation_text"):
