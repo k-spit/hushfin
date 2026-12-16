@@ -755,15 +755,21 @@ def send_control_command(
             nl = data.find(b"\n")
             if nl != -1:
                 if len(buf) + nl > _MAX_RESPONSE_BYTES:
-                    raise ControlSocketError(
+                    err = ControlSocketError(
                         f"Response from control socket {socket_path} exceeded max length."
                     )
+                    if write_err is not None:
+                        raise err from write_err
+                    raise err
                 buf.extend(data[:nl])
                 break
             if len(buf) + len(data) > _MAX_RESPONSE_BYTES:
-                raise ControlSocketError(
+                err = ControlSocketError(
                     f"Response from control socket {socket_path} exceeded max length."
                 )
+                if write_err is not None:
+                    raise err from write_err
+                raise err
             buf.extend(data)
         if not buf.strip() and write_err is not None:
             raise write_err
@@ -780,9 +786,23 @@ def send_control_command(
     try:
         parsed = json.loads(raw)
     except json.JSONDecodeError as exc:
+        if write_err is not None:
+            raise ControlSocketError(
+                f"Invalid JSON response from control socket after write error ({write_err}): {exc}"
+            ) from write_err
         raise ControlSocketError(f"Invalid JSON response from control socket: {exc}") from exc
     if not isinstance(parsed, dict):
+        if write_err is not None:
+            raise ControlSocketError(
+                f"Control socket response must be a JSON object (write error: {write_err})."
+            ) from write_err
         raise ControlSocketError("Control socket response must be a JSON object.")
+    # After a write failure the command was not reliably delivered; only an explicit JSON denial
+    # (`"ok": false`, strictly boolean) may be returned instead of surfacing the write error.
+    if write_err is not None and parsed.get("ok") is not False:
+        raise ControlSocketError(
+            f"Failed to communicate with {socket_path}: {write_err}"
+        ) from write_err
 
     flush_raw = parsed.get("flush_latency_ms")
     flush_ms = float(flush_raw) if isinstance(flush_raw, (int, float)) else None

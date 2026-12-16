@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import select
 import signal
 import socket
 import stat
@@ -393,11 +394,16 @@ def test_send_control_command_drains_early_rejection_after_broken_pipe_and_fails
         cancel_called = True
         return 0.0
 
-    class _DelayedSendSocket(real_socket_cls):
+    class _WaitCloseBeforeSendSocket(real_socket_cls):
         def connect(self, address: object) -> None:
             super().connect(address)  # type: ignore[arg-type]
-            # Wait briefly so the server's accept -> reject -> close completes before sendall().
-            time.sleep(0.03)
+            # Synchronize deterministically on peer close (POLLHUP) before calling sendall().
+            poller = select.poll()
+            poller.register(self.fileno(), select.POLLHUP)
+            events = poller.poll(2000)
+            assert any(mask & (select.POLLHUP | select.POLLERR) for _fd, mask in events), (
+                f"peer did not close before sendall (events={events!r})"
+            )
 
         def sendall(self, data: bytes, flags: int = 0) -> None:  # type: ignore[override]
             nonlocal saw_broken_pipe
@@ -416,7 +422,7 @@ def test_send_control_command_drains_early_rejection_after_broken_pipe_and_fails
         peer_uid_getter=lambda _conn: os.getuid() + 1234,
         install_sigusr1=False,
     ):
-        monkeypatch.setattr(sock_mod.socket, "socket", _DelayedSendSocket)
+        monkeypatch.setattr(sock_mod.socket, "socket", _WaitCloseBeforeSendSocket)
         for cmd in ("TOGGLE NEXUS", "CANCEL"):
             saw_broken_pipe = False
             resp = send_control_command(sock_path, cmd)
@@ -428,11 +434,13 @@ def test_send_control_command_drains_early_rejection_after_broken_pipe_and_fails
     assert toggle_called is False
     assert cancel_called is False
 
-    # Negative control 1: peer closes immediately WITHOUT sending any response -> must STILL fail.
+    # Negative controls: after EPIPE, only a valid JSON object with `"ok": false` (boolean) is
+    # accepted; silent close, malformed JSON, non-object JSON, `"ok": true`, and missing or
+    # non-boolean `"ok"` must all raise ControlSocketError preserving the write-error cause.
     silent_sock = short_sock_dir / "epipe" / "silent.sock"
     listener = real_socket_cls(socket.AF_UNIX, socket.SOCK_STREAM)
     listener.bind(str(silent_sock))
-    listener.listen(2)
+    listener.listen(8)
 
     def _accept_and_close(reply: bytes | None) -> None:
         conn, _ = listener.accept()
@@ -442,24 +450,34 @@ def test_send_control_command_drains_early_rejection_after_broken_pipe_and_fails
         finally:
             conn.close()
 
-    try:
-        t1 = threading.Thread(target=_accept_and_close, args=(None,), daemon=True)
-        t1.start()
-        monkeypatch.setattr(sock_mod.socket, "socket", _DelayedSendSocket)
-        saw_broken_pipe = False
-        with pytest.raises(ControlSocketError, match="Failed to communicate"):
-            send_control_command(silent_sock, "TOGGLE NEXUS")
-        assert saw_broken_pipe is True
-        t1.join(timeout=1.0)
+    negative_cases: list[tuple[bytes | None, str, str]] = [
+        (None, "TOGGLE NEXUS", "Failed to communicate"),
+        (b"   \n", "TOGGLE NEXUS", "Failed to communicate"),
+        (b"not-json\n", "CANCEL", "Invalid JSON response"),
+        (b'["ok", false]\n', "CANCEL", "must be a JSON object"),
+        (
+            b'{"ok":true,"command":"STOP","state":"idle","detail":"stopped"}\n',
+            "STOP",
+            "Failed to communicate",
+        ),
+        (b"{}\n", "TOGGLE NEXUS", "Failed to communicate"),
+        (b'{"ok":0,"detail":"non-bool zero"}\n', "TOGGLE NEXUS", "Failed to communicate"),
+        (b'{"ok":"","detail":"non-bool empty"}\n', "CANCEL", "Failed to communicate"),
+        (b'{"ok":null,"detail":"non-bool null"}\n', "CANCEL", "Failed to communicate"),
+        (b'{"ok":"false","detail":"non-bool str"}\n', "CANCEL", "Failed to communicate"),
+    ]
 
-        # Negative control 2: peer sends non-JSON garbage and closes -> must STILL fail.
-        t2 = threading.Thread(target=_accept_and_close, args=(b"not-json\n",), daemon=True)
-        t2.start()
-        saw_broken_pipe = False
-        with pytest.raises(ControlSocketError, match="Invalid JSON response"):
-            send_control_command(silent_sock, "CANCEL")
-        assert saw_broken_pipe is True
-        t2.join(timeout=1.0)
+    try:
+        monkeypatch.setattr(sock_mod.socket, "socket", _WaitCloseBeforeSendSocket)
+        for reply, cmd, expected_msg in negative_cases:
+            t = threading.Thread(target=_accept_and_close, args=(reply,), daemon=True)
+            t.start()
+            saw_broken_pipe = False
+            with pytest.raises(ControlSocketError, match=expected_msg) as exc_info:
+                send_control_command(silent_sock, cmd)
+            assert saw_broken_pipe is True, f"expected EPIPE for reply={reply!r}"
+            assert isinstance(exc_info.value.__cause__, (BrokenPipeError, ConnectionResetError))
+            t.join(timeout=1.0)
     finally:
         monkeypatch.setattr(sock_mod.socket, "socket", real_socket_cls)
         listener.close()
