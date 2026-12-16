@@ -82,6 +82,10 @@ class LocalOnnxTts:
     def sample_rate(self) -> int:
         return self._sample_rate
 
+    def preload(self) -> None:
+        """Eagerly load the Piper ONNX voice model into CPU memory."""
+        self._ensure_loaded()
+
     def _import_piper(self) -> Any:
         for mod_name in ("piper_tts", "piper"):
             try:
@@ -371,6 +375,10 @@ class KartoffelTinyVocaTts:
     def voices(self) -> tuple[str, ...]:
         self._ensure_loaded()
         return self._voices
+
+    def preload(self) -> None:
+        """Eagerly load the Kartoffel-TinyVoca model into CPU memory."""
+        self._ensure_loaded()
 
     def _import_dependencies(self) -> tuple[Any, Any]:
         missing: list[str] = []

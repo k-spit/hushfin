@@ -1,4 +1,4 @@
-"""Main CLI entrypoint for Hushfin (`hushfin doctor|status|listen|stop|bench`)."""
+"""Main CLI entrypoint for Hushfin (`hushfin doctor|status|listen|daemon|stop|bench`)."""
 
 from __future__ import annotations
 
@@ -19,10 +19,27 @@ from typing import Any
 from hushfin import __version__
 from hushfin.audio.pipewire import PipeWireAudioIO, PipeWireDiscovery, PipeWireError
 from hushfin.bench import run_m1_benchmarks
+from hushfin.clipboard.wayland import (
+    ClipboardAdapter,
+    DryRunClipboard,
+    WaylandClipboard,
+    is_notify_send_available,
+    is_wl_copy_available,
+)
 from hushfin.config import HushfinConfig, load_config
 from hushfin.control.socket import ControlSocketError, ControlSocketServer, send_control_command
-from hushfin.interfaces import AudioHealth, LanguageCode, PcmChunk, SttProvider, TtsProvider
+from hushfin.daemon import DaemonDryRunAudioIO, DryRunOrcaReadAdapter, HushfinDaemon
+from hushfin.interfaces import (
+    AudioHealth,
+    AudioIO,
+    LanguageCode,
+    OrcaReadAdapter,
+    PcmChunk,
+    SttProvider,
+    TtsProvider,
+)
 from hushfin.orca.adapter import OrcaAdapterError, OrcaCliReadAdapter, resolve_orca_cli_binary
+from hushfin.orca.bridge import OrcaVoiceBridge
 from hushfin.security.audit import AuditLogger
 from hushfin.security.redaction import HushfinRedactor, is_mcp_cordon_available
 from hushfin.turn.manager import TurnManager, run_interactive_listen
@@ -101,6 +118,18 @@ def run_doctor(config: HushfinConfig) -> dict[str, Any]:
     pw_record = shutil.which("pw-record")
     pw_play = shutil.which("pw-play")
     pactl = shutil.which("pactl")
+    wl_copy_available = is_wl_copy_available()
+    notify_send_available = is_notify_send_available()
+
+    daemon_socket_reachable = False
+    daemon_state: str | None = None
+    try:
+        ping_resp = send_control_command(config.control_socket_path, "PING", timeout=0.3)
+        daemon_socket_reachable = bool(ping_resp.ok)
+        daemon_state = ping_resp.state or None
+    except ControlSocketError:
+        daemon_socket_reachable = False
+        daemon_state = None
 
     redactor = HushfinRedactor(exclude_projects=config.exclude_projects)
     cordon_available = is_mcp_cordon_available()
@@ -129,6 +158,14 @@ def run_doctor(config: HushfinConfig) -> dict[str, Any]:
             "pw_play": pw_play is not None,
             "pactl": pactl is not None,
         },
+        "clipboard": {
+            "wl_copy_available": wl_copy_available,
+            "notify_send_available": notify_send_available,
+        },
+        "daemon": {
+            "socket_reachable": daemon_socket_reachable,
+            "daemon_state": daemon_state,
+        },
         "pipewire": {
             "ok": audio_health.ok,
             "input_pattern": config.input_node_pattern,
@@ -147,6 +184,7 @@ def run_doctor(config: HushfinConfig) -> dict[str, Any]:
             "binary_resolved": orca_binary is not None,
             "not_gnome_screen_reader": orca_ok,
             "bot_name": config.orca_bot_name,
+            "prompt_bridge_enabled": config.orca_prompt_bridge,
             "error": orca_error,
         },
         "security": {
@@ -175,6 +213,16 @@ def _print_doctor_human(report: dict[str, Any]) -> None:
         f"  PipeWire CLI: pactl={bins['pactl']} pw-record={bins['pw_record']} "
         f"pw-play={bins['pw_play']}"
     )
+    clip = report["clipboard"]
+    print(
+        f"  Clipboard: wl-copy={clip['wl_copy_available']} "
+        f"notify-send={clip['notify_send_available']}"
+    )
+    dmn = report["daemon"]
+    print(
+        f"  Daemon: socket_reachable={dmn['socket_reachable']} "
+        f"state={dmn['daemon_state'] or 'stopped'}"
+    )
     pw = report["pipewire"]
     in_dev = pw["input_device"]
     out_dev = pw["output_device"]
@@ -192,8 +240,9 @@ def _print_doctor_human(report: dict[str, Any]) -> None:
         print(f"  ERROR: {err}")
     orca = report["orca"]
     print(
-        f"  Orca CLI (read-only): ok={orca['ok']} "
-        f"not_screen_reader={orca['not_gnome_screen_reader']}"
+        f"  Orca CLI: ok={orca['ok']} "
+        f"not_screen_reader={orca['not_gnome_screen_reader']} "
+        f"prompt_bridge_enabled={orca['prompt_bridge_enabled']}"
     )
     if orca["error"]:
         print(f"  Orca error: {orca['error']}")
@@ -254,7 +303,7 @@ def _build_tts_provider(
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="hushfin",
-        description="Hushfin — Voice and Wayland companion for Orca NEXUS (Milestone 1).",
+        description="Hushfin — Voice and Wayland companion for Orca NEXUS.",
     )
     parser.add_argument(
         "--version",
@@ -351,6 +400,55 @@ def build_parser() -> argparse.ArgumentParser:
         type=Path,
         default=None,
         help="Override local Unix control socket path.",
+    )
+
+    p_daemon = subparsers.add_parser(
+        "daemon",
+        help="Run the warm Hushfin background daemon listening on the local control socket.",
+    )
+    p_daemon.add_argument(
+        "--lang",
+        choices=("en", "de", "auto"),
+        default=None,
+        help="Language override (en, de, or auto; defaults to `default_language` in config.toml).",
+    )
+    p_daemon.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Run with MockStt + SynthToneTts + in-memory PipeWire/clipboard/Orca doubles.",
+    )
+    p_daemon.add_argument(
+        "--no-preload",
+        action="store_true",
+        help="Skip eager STT/TTS model preloading on daemon startup.",
+    )
+    p_daemon.add_argument(
+        "--socket",
+        type=Path,
+        default=None,
+        help="Override local Unix control socket path.",
+    )
+    p_daemon.add_argument(
+        "--stt-model",
+        default="auto",
+        help="Local STT model alias (auto, parakeet:v3, or canary:180m-flash).",
+    )
+    p_daemon.add_argument(
+        "--tts-provider",
+        choices=("auto", "synth", "piper", "kartoffel"),
+        default=None,
+        help="TTS provider override (auto, synth, piper, or kartoffel).",
+    )
+    p_daemon.add_argument(
+        "--tts-voice",
+        default=None,
+        help="Voice identifier override for neural TTS providers (e.g. m10 for kartoffel).",
+    )
+    p_daemon.add_argument(
+        "--tts-model",
+        type=Path,
+        default=None,
+        help="Optional Piper ONNX voice model path; defaults to SynthToneTts if omitted.",
     )
 
     p_stop = subparsers.add_parser("stop", help="Send emergency STOP to running Hushfin daemon.")
@@ -525,6 +623,100 @@ def _cmd_listen(
     return 0
 
 
+def _cmd_daemon(
+    config: HushfinConfig,
+    *,
+    dry_run: bool,
+    no_preload: bool,
+    lang: LanguageCode | None,
+    stt_model: str,
+    tts_model: Path | None,
+    tts_provider: str | None,
+    tts_voice: str | None,
+    socket_override: Path | None,
+) -> int:
+    active_lang: LanguageCode = lang if lang is not None else config.default_language
+    redactor = HushfinRedactor(exclude_projects=config.exclude_projects)
+    audit = AuditLogger(config.audit_dir, redactor=redactor)
+
+    audio: AudioIO
+    stt: SttProvider
+    tts: TtsProvider
+    orca_read: OrcaReadAdapter
+    clipboard: ClipboardAdapter
+    orca_bridge = OrcaVoiceBridge(
+        enabled=config.orca_prompt_bridge,
+        cli_path=config.orca_cli_path,
+        bot_name=config.orca_bot_name,
+        reply_timeout_s=config.orca_reply_timeout_s,
+        redactor=redactor,
+        audit_logger=audit,
+    )
+
+    if dry_run:
+        audio = DaemonDryRunAudioIO()
+        stt = MockStt(("What is NEXUS waiting on?",))
+        tts = SynthToneTts()
+        orca_read = DryRunOrcaReadAdapter(bot_name=config.orca_bot_name)
+        clipboard = DryRunClipboard(
+            redactor=redactor,
+            redact_dictation=config.redact_dictation,
+        )
+    else:
+        try:
+            tts = _build_tts_provider(
+                config,
+                tts_provider=tts_provider,
+                tts_model=tts_model,
+                tts_voice=tts_voice,
+            )
+        except (ValueError, ImportError, OSError) as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 1
+        audio = PipeWireAudioIO(
+            input_pattern=config.input_node_pattern,
+            output_pattern=config.output_node_pattern,
+            keep_audio=config.keep_audio,
+        )
+        stt = OnnxAsrStt(model=stt_model)
+        orca_read = OrcaCliReadAdapter(
+            cli_path=config.orca_cli_path,
+            bot_name=config.orca_bot_name,
+            redactor=redactor,
+        )
+        clipboard = WaylandClipboard(
+            redactor=redactor,
+            redact_dictation=config.redact_dictation,
+            desktop_notifications=config.desktop_notifications,
+        )
+
+    sock_path = socket_override if socket_override is not None else config.control_socket_path
+    daemon = HushfinDaemon(
+        audio=audio,
+        stt=stt,
+        tts=tts,
+        redactor=redactor,
+        audit_logger=audit,
+        orca_read=orca_read,
+        orca_bridge=orca_bridge,
+        clipboard=clipboard,
+        socket_path=sock_path,
+        language=active_lang,
+        keep_audio=config.keep_audio,
+        max_capture_seconds=config.max_capture_seconds,
+        audio_cues=config.audio_cues,
+        orca_prompt_bridge=config.orca_prompt_bridge,
+        preload=not no_preload,
+        dry_run=dry_run,
+    )
+
+    try:
+        return daemon.serve_forever()
+    except (ControlSocketError, ValueError, ImportError, OSError, PipeWireError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+
+
 def _cmd_stop(config: HushfinConfig, *, socket_override: Path | None, as_json: bool) -> int:
     sock_path = socket_override if socket_override is not None else config.control_socket_path
     try:
@@ -588,6 +780,18 @@ def main(argv: Sequence[str] | None = None) -> int:
             dry_run=args.dry_run,
             lang=args.lang,
             once=args.once,
+            stt_model=args.stt_model,
+            tts_model=args.tts_model,
+            tts_provider=args.tts_provider,
+            tts_voice=args.tts_voice,
+            socket_override=args.socket,
+        )
+    if args.subcommand == "daemon":
+        return _cmd_daemon(
+            config,
+            dry_run=args.dry_run,
+            no_preload=args.no_preload,
+            lang=args.lang,
             stt_model=args.stt_model,
             tts_model=args.tts_model,
             tts_provider=args.tts_provider,

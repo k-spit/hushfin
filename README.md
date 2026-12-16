@@ -1,6 +1,6 @@
 # Hushfin — Voice & Wayland Companion for Orca NEXUS
 
-> **Status:** **Milestone 1 (`v0.1.0a2`) implemented** — stdlib-only core package, fail-closed PipeWire H570e targeting, `< 30 ms` local barge-in / emergency stop, strictly read-only `orca-ide` adapter, `mcp-cordon` redaction, native German status/reply phrasing, optional CPU-only `Kartoffel-TinyVoca-v0.1` German TTS, and verified local benchmark harness (MIT open-source). Interactive spoken H570e microphone capture remains pending owner manual unmute and live speech check (H570e input is intentionally left untouched by safety policy).
+> **Status:** **Milestone 2 (`v0.2.0a1`) implemented** — warm toggle daemon (`hushfin daemon`) with `IDLE`/`LISTENING_NEXUS`/`LISTENING_DICTATE`/`PROCESSING`/`SPEAKING` state machine, extended `SO_PEERCRED` control socket (`TOGGLE NEXUS`, `TOGGLE DICTATE`, `CANCEL`, `STOP`, `PING`, `STATUS`), pure-stdlib 24 kHz audio cues, Wayland `wl-copy` dictation-to-clipboard with secret redaction, opt-in direct Orca NEXUS voice prompt bridge (`orca_prompt_bridge = false` default), and portable `systemd --user` service template — built on Milestone 1's zero-dependency core, fail-closed PipeWire targeting, `< 30 ms` local barge-in, read-only `orca-ide` adapter, and `mcp-cordon` redaction (MIT open-source).
 
 **Hushfin** is a native, voice-controlled interface and GNOME Wayland perception/desktop-control companion that extends our existing **Orca** (`v1.4.308`) and **NEXUS** orchestration stack on Ubuntu `24.04.5 LTS`.
 
@@ -51,7 +51,7 @@ flowchart LR
 
 ---
 
-## Installation & Quickstart (`v0.1.0a2`)
+## Installation & Quickstart (`v0.2.0a1`)
 
 Hushfin targets **Python 3.12+** with a zero-dependency standard-library core and opt-in extras:
 
@@ -69,12 +69,87 @@ pip install 'hushfin[cordon]'      # mcp-cordon secret redaction engine
 uv pip install --extra-index-url https://download.pytorch.org/whl/cpu 'hushfin[kartoffel-tts]'
 ```
 
-> **German TTS Model Attribution:** The `[kartoffel-tts]` extra downloads [`SebastianBodza/Kartoffel-TinyVoca-v0.1`](https://huggingface.co/SebastianBodza/Kartoffel-TinyVoca-v0.1) by **Sebastian Bodza** (licensed under **CC-BY-4.0**), offering **74 German voices** at 24 kHz strictly on CPU using its bundled pure-Python German G2P frontend (`dizione`, no `espeak-ng` required). The `[local-stt]` extra now also includes `huggingface-hub>=0.25.0` directly for seamless `onnx-asr` model downloads.
+> **German TTS Model Attribution:** The `[kartoffel-tts]` extra downloads [`SebastianBodza/Kartoffel-TinyVoca-v0.1`](https://huggingface.co/SebastianBodza/Kartoffel-TinyVoca-v0.1) by **Sebastian Bodza** (licensed under **CC-BY-4.0**), offering **74 German voices** at 24 kHz strictly on CPU using its bundled pure-Python German G2P frontend (`dizione`, no `espeak-ng` required). The `[local-stt]` extra includes `huggingface-hub>=0.25.0` directly for seamless `onnx-asr` model downloads.
 
-### Milestone 1 CLI Commands
+### Milestone 2: Warm Daemon, Toggle Modes & Wayland Dictation
+
+Start the warm background daemon once (preloads local STT/TTS into CPU RAM when enabled, binds the `0600` `SO_PEERCRED`-verified Unix socket at `$XDG_RUNTIME_DIR/hushfin/control.sock`):
 
 ```bash
-# Inspect PipeWire H570e node matching, mute warnings, Orca CLI guard, and extras (read-only)
+# Unattended end-to-end verification (in-memory audio, MockStt, SynthToneTts, DryRunClipboard)
+hushfin daemon --dry-run
+
+# Live warm daemon (CPU-only STT/TTS, audio cues enabled, read-only Orca default)
+hushfin daemon --lang auto --stt-model auto --tts-provider kartoffel --tts-voice m10
+
+# Skip eager model preload on startup if desired
+hushfin daemon --no-preload
+```
+
+Control the running daemon via `hushfin-ctl` (designed for sub-10 ms desktop hotkey dispatch):
+
+```bash
+# Press once to start listening in NEXUS mode (chime), press again to stop & process,
+# or press during PROCESSING/SPEAKING for immediate local barge-in (< 30 ms PipeWire flush):
+hushfin-ctl toggle          # defaults to `nexus` (sends TOGGLE NEXUS)
+hushfin-ctl toggle nexus    # explicit NEXUS voice mode
+hushfin-ctl toggle dictate  # Wayland clipboard dictation mode (`wl-copy` via stdin)
+
+# Abort immediately during LISTENING/PROCESSING/SPEAKING (zeros PCM, never transcribes/sends/copies):
+hushfin-ctl cancel
+
+# Emergency stop (local audio & pending bridge wait only — never stops Orca workers):
+hushfin-ctl stop
+hushfin-ctl ping
+hushfin-ctl status --json
+```
+
+#### GNOME Custom Shortcuts (Option C: Toggle NEXUS + Dictate + Cancel)
+
+Because GNOME 46 on Ubuntu 24.04 does not expose the `GlobalShortcuts` Wayland portal, bind `hushfin-ctl` directly in **Settings → Keyboard → View and Customize Shortcuts → Custom Shortcuts**:
+
+| Action | Command | Suggested Shortcut |
+|---|---|---|
+| Toggle NEXUS Voice (start / stop / barge-in) | `hushfin-ctl toggle nexus` | `Super+Shift+V` (or `Super+Space` / unused media key) |
+| Toggle Wayland Dictation (`wl-copy`) | `hushfin-ctl toggle dictate` | `Super+Shift+D` |
+| Cancel / Abort Active Turn | `hushfin-ctl cancel` | `Super+Shift+Escape` |
+| Emergency Local Audio Stop | `hushfin-ctl stop` | `Super+Ctrl+Escape` |
+
+> **Dictation & Clipboard Safety:** Dictation mode pipes UTF-8 text strictly to `wl-copy` via `stdin` (never via CLI `argv` or a shell) and applies `mcp-cordon` secret redaction by default (`redact_dictation = true`). Install `wl-clipboard` for `wl-copy`. Desktop notifications (`notify-send --app-name=Hushfin`) are opt-in (`desktop_notifications = false` by default) and always pass only a short, redacted summary.
+
+#### Configuration & Opt-In Orca NEXUS Voice Prompt Bridge (`~/.config/hushfin/config.toml`)
+
+Hushfin preserves Milestone 1's **strictly read-only Orca default**: `orca_prompt_bridge = false`. With the bridge disabled, local status queries (*"What is NEXUS waiting on?"*, *"Wie ist der Status?"*) and `DICTATE` clipboard mode work immediately, while general NEXUS prompts fail closed with a spoken notice without writing to Orca.
+
+To opt in to direct NEXUS voice prompts over a dedicated Orca Run (`orchestration run-create`, `send --body-file` with `0600` redacted temp file, and cooperatively cancellable `check --wait`), explicitly enable `orca_prompt_bridge = true` in `~/.config/hushfin/config.toml`:
+
+```toml
+# ~/.config/hushfin/config.toml
+default_language = "auto"        # "en", "de", or "auto"
+orca_prompt_bridge = false       # Opt-in: set true to forward general NEXUS prompts
+orca_reply_timeout_s = 90.0      # Range: 1.0 .. 600.0 seconds
+max_capture_seconds = 120.0      # Range: 5.0 .. 600.0 seconds (bounded capture auto-stop)
+audio_cues = true                # Pure-stdlib 24 kHz audio state chimes
+redact_dictation = true          # Redact secrets via mcp-cordon before wl-copy
+desktop_notifications = false    # Opt-in best-effort notify-send on dictation copy
+```
+
+#### `systemd --user` Service Setup
+
+A portable user unit template is included at [`contrib/systemd/hushfin.service`](contrib/systemd/hushfin.service) (uses `%h/.local/bin/hushfin` with no hardcoded user paths):
+
+```bash
+mkdir -p ~/.config/systemd/user
+cp contrib/systemd/hushfin.service ~/.config/systemd/user/hushfin.service
+systemctl --user daemon-reload
+systemctl --user enable --now hushfin.service
+systemctl --user status hushfin.service
+```
+
+### Diagnostics, Status, PTT Listen & Benchmarks
+
+```bash
+# Inspect PipeWire node matching, clipboard tools, daemon socket reachability, Orca CLI guard & extras
 hushfin doctor
 hushfin doctor --json
 
@@ -84,16 +159,10 @@ hushfin status --json
 hushfin status --speak
 hushfin status --speak --lang de --tts-provider kartoffel --tts-voice m10
 
-# Push-to-Talk local voice loop (use --dry-run --once for unattended verification)
+# Interactive Push-to-Talk loop (Milestone 1)
 hushfin listen --dry-run --once --lang en
 hushfin listen --lang en
 hushfin listen --lang de --stt-model canary:180m-flash --tts-provider kartoffel --tts-voice m10
-
-# Local emergency stop & control socket inspection (< 30 ms p50 playback flush)
-hushfin stop
-hushfin-ctl ping
-hushfin-ctl status
-hushfin-ctl stop
 
 # Reproducible non-destructive Milestone 1 latency benchmark suite
 hushfin bench --runs 20 --output benchmarks/results/m1-2026-12-16.json

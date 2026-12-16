@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 import tempfile
 import tomllib
@@ -72,15 +73,22 @@ def default_control_socket_path(env: Mapping[str, str] | None = None) -> Path:
 
 @dataclass(frozen=True, slots=True)
 class HushfinConfig:
-    """Runtime configuration for Hushfin Milestone 1."""
+    """Runtime configuration for Hushfin."""
 
     keep_audio: bool = False
     input_node_pattern: str = DEFAULT_INPUT_NODE_PATTERN
     output_node_pattern: str = DEFAULT_OUTPUT_NODE_PATTERN
     exclude_projects: tuple[str, ...] = ()
     language: LanguageCode = "en"
+    default_language: LanguageCode = "auto"
     orca_cli_path: str | None = None
     orca_bot_name: str = DEFAULT_BOT_NAME
+    orca_prompt_bridge: bool = False
+    orca_reply_timeout_s: float = 90.0
+    max_capture_seconds: float = 120.0
+    audio_cues: bool = True
+    redact_dictation: bool = True
+    desktop_notifications: bool = False
     tts_provider: TtsProviderName = "auto"
     tts_model_path: Path | None = None
     tts_voice: str = DEFAULT_KARTOFFEL_VOICE
@@ -88,11 +96,59 @@ class HushfinConfig:
     audit_dir: Path = field(default_factory=default_audit_dir)
     control_socket_path: Path = field(default_factory=default_control_socket_path)
 
+    def __post_init__(self) -> None:
+        _as_bool(self.keep_audio, "keep_audio")
+        _as_non_empty_str(self.input_node_pattern, "input_node_pattern")
+        _as_non_empty_str(self.output_node_pattern, "output_node_pattern")
+        if self.language not in VALID_LANGUAGES:
+            raise ValueError(
+                f"Config field 'language' must be one of {sorted(VALID_LANGUAGES)}."
+            )
+        if self.default_language not in VALID_LANGUAGES:
+            raise ValueError(
+                f"Config field 'default_language' must be one of {sorted(VALID_LANGUAGES)}."
+            )
+        _as_non_empty_str(self.orca_bot_name, "orca_bot_name")
+        _as_bool(self.orca_prompt_bridge, "orca_prompt_bridge")
+        _as_bounded_float(
+            self.orca_reply_timeout_s,
+            "orca_reply_timeout_s",
+            min_val=1.0,
+            max_val=600.0,
+        )
+        _as_bounded_float(
+            self.max_capture_seconds,
+            "max_capture_seconds",
+            min_val=5.0,
+            max_val=600.0,
+        )
+        _as_bool(self.audio_cues, "audio_cues")
+        _as_bool(self.redact_dictation, "redact_dictation")
+        _as_bool(self.desktop_notifications, "desktop_notifications")
+        if self.tts_provider not in VALID_TTS_PROVIDERS:
+            raise ValueError(
+                f"Config field 'tts_provider' must be one of {sorted(VALID_TTS_PROVIDERS)}."
+            )
+        _as_non_empty_str(self.tts_voice, "tts_voice")
+
 
 def _as_bool(value: Any, name: str) -> bool:
     if isinstance(value, bool):
         return value
     raise ValueError(f"Config field {name!r} must be a boolean.")
+
+
+def _as_bounded_float(value: Any, name: str, *, min_val: float, max_val: float) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"Config field {name!r} must be a number.")
+    parsed = float(value)
+    if not math.isfinite(parsed):
+        raise ValueError(f"Config field {name!r} must be finite.")
+    if parsed < min_val or parsed > max_val:
+        raise ValueError(
+            f"Config field {name!r} must be between {min_val} and {max_val} (got {parsed})."
+        )
+    return parsed
 
 
 def _as_non_empty_str(value: Any, name: str) -> str:
@@ -156,6 +212,13 @@ def load_config(
         raise ValueError(f"Config field 'language' must be one of {sorted(VALID_LANGUAGES)}.")
     language = cast(LanguageCode, raw_lang)
 
+    raw_default_lang = section.get("default_language", "auto")
+    if not isinstance(raw_default_lang, str) or raw_default_lang not in VALID_LANGUAGES:
+        raise ValueError(
+            f"Config field 'default_language' must be one of {sorted(VALID_LANGUAGES)}."
+        )
+    default_language = cast(LanguageCode, raw_default_lang)
+
     orca_cli_path: str | None = None
     if "orca_cli_path" in section and section["orca_cli_path"] is not None:
         orca_cli_path = _as_non_empty_str(section["orca_cli_path"], "orca_cli_path")
@@ -164,6 +227,47 @@ def load_config(
         _as_non_empty_str(section["orca_bot_name"], "orca_bot_name")
         if "orca_bot_name" in section
         else DEFAULT_BOT_NAME
+    )
+
+    orca_prompt_bridge = (
+        _as_bool(section["orca_prompt_bridge"], "orca_prompt_bridge")
+        if "orca_prompt_bridge" in section
+        else False
+    )
+    orca_reply_timeout_s = (
+        _as_bounded_float(
+            section["orca_reply_timeout_s"],
+            "orca_reply_timeout_s",
+            min_val=1.0,
+            max_val=600.0,
+        )
+        if "orca_reply_timeout_s" in section
+        else 90.0
+    )
+    max_capture_seconds = (
+        _as_bounded_float(
+            section["max_capture_seconds"],
+            "max_capture_seconds",
+            min_val=5.0,
+            max_val=600.0,
+        )
+        if "max_capture_seconds" in section
+        else 120.0
+    )
+    audio_cues = (
+        _as_bool(section["audio_cues"], "audio_cues")
+        if "audio_cues" in section
+        else True
+    )
+    redact_dictation = (
+        _as_bool(section["redact_dictation"], "redact_dictation")
+        if "redact_dictation" in section
+        else True
+    )
+    desktop_notifications = (
+        _as_bool(section["desktop_notifications"], "desktop_notifications")
+        if "desktop_notifications" in section
+        else False
     )
 
     raw_tts_provider = section.get("tts_provider", "auto")
@@ -204,8 +308,15 @@ def load_config(
         output_node_pattern=output_node_pattern,
         exclude_projects=exclude_projects,
         language=language,
+        default_language=default_language,
         orca_cli_path=orca_cli_path,
         orca_bot_name=orca_bot_name,
+        orca_prompt_bridge=orca_prompt_bridge,
+        orca_reply_timeout_s=orca_reply_timeout_s,
+        max_capture_seconds=max_capture_seconds,
+        audio_cues=audio_cues,
+        redact_dictation=redact_dictation,
+        desktop_notifications=desktop_notifications,
         tts_provider=tts_provider,
         tts_model_path=tts_model_path,
         tts_voice=tts_voice,

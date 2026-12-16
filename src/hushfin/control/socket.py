@@ -52,7 +52,7 @@ class _ClientState:
 
 
 class ControlSocketServer:
-    """User-private Unix socket server (`0700` dir, `0600` socket) for STOP/PING/STATUS."""
+    """User-private Unix socket server (`0700` dir, `0600` socket) for daemon & PTT control."""
 
     def __init__(
         self,
@@ -60,6 +60,8 @@ class ControlSocketServer:
         *,
         on_stop: Callable[[], float | None],
         on_status: Callable[[], dict[str, Any]] | None = None,
+        on_toggle: Callable[[str], ControlResponse | dict[str, Any]] | None = None,
+        on_cancel: Callable[[], ControlResponse | dict[str, Any] | float | None] | None = None,
         allowed_uid: int | None = None,
         install_sigusr1: bool = True,
         peer_uid_getter: Callable[[socket.socket], int] | None = None,
@@ -68,6 +70,8 @@ class ControlSocketServer:
         self._socket_path = socket_path
         self._on_stop = on_stop
         self._on_status = on_status
+        self._on_toggle = on_toggle
+        self._on_cancel = on_cancel
         self._allowed_uid = os.getuid() if allowed_uid is None else allowed_uid
         self._install_sigusr1 = install_sigusr1
         self._peer_uid_getter = peer_uid_getter if peer_uid_getter is not None else get_peer_uid
@@ -446,6 +450,38 @@ class ControlSocketServer:
             )
             self._close_client(selector, clients, conn)
 
+    @staticmethod
+    def _serialize_callback_response(
+        result: ControlResponse | dict[str, Any],
+        *,
+        default_command: str,
+        default_state: str,
+        default_detail: str,
+    ) -> dict[str, Any]:
+        if isinstance(result, ControlResponse):
+            payload: dict[str, Any] = {
+                "ok": result.ok,
+                "command": result.command or default_command,
+                "state": result.state or default_state,
+                "detail": result.detail or default_detail,
+                "extra": dict(result.extra),
+            }
+            if result.flush_latency_ms is not None:
+                payload["flush_latency_ms"] = result.flush_latency_ms
+            return payload
+        payload = {
+            "ok": bool(result.get("ok", True)),
+            "command": str(result.get("command", default_command)),
+            "state": str(result.get("state", default_state)),
+            "detail": str(result.get("detail", default_detail)),
+            "extra": dict(result.get("extra", {}))
+            if isinstance(result.get("extra"), dict)
+            else {},
+        }
+        if "flush_latency_ms" in result and result["flush_latency_ms"] is not None:
+            payload["flush_latency_ms"] = result["flush_latency_ms"]
+        return payload
+
     def _dispatch_request(self, conn: socket.socket, raw: str) -> None:
         try:
             request = json.loads(raw)
@@ -463,7 +499,7 @@ class ControlSocketServer:
             )
             return
 
-        cmd = str(request.get("command", "")).strip().upper()
+        cmd = " ".join(str(request.get("command", "")).strip().upper().split())
         if cmd == "PING":
             status_info = self._on_status() if self._on_status is not None else {}
             self._send_json(
@@ -502,13 +538,103 @@ class ControlSocketServer:
                     "extra": status_info,
                 },
             )
+        elif cmd in ("TOGGLE", "TOGGLE NEXUS", "TOGGLE DICTATE"):
+            raw_mode = request.get("mode")
+            if cmd == "TOGGLE" and raw_mode is not None:
+                mode = str(raw_mode).strip().lower()
+                if mode not in ("nexus", "dictate"):
+                    self._send_json(
+                        conn,
+                        {
+                            "ok": False,
+                            "command": cmd,
+                            "detail": (
+                                f"unsupported toggle mode {raw_mode!r}; expected 'nexus' or "
+                                "'dictate'"
+                            ),
+                        },
+                    )
+                    return
+            elif cmd == "TOGGLE DICTATE":
+                mode = "dictate"
+            else:
+                mode = "nexus"
+
+            canonical_cmd = f"TOGGLE {mode.upper()}"
+            if self._on_toggle is None:
+                status_info = self._on_status() if self._on_status is not None else {}
+                self._send_json(
+                    conn,
+                    {
+                        "ok": False,
+                        "command": canonical_cmd,
+                        "state": str(status_info.get("state", "idle")),
+                        "detail": "toggle command is not supported by this server",
+                        "extra": status_info,
+                    },
+                )
+                return
+
+            toggle_res = self._on_toggle(mode)
+            status_info = self._on_status() if self._on_status is not None else {}
+            self._send_json(
+                conn,
+                self._serialize_callback_response(
+                    toggle_res,
+                    default_command=canonical_cmd,
+                    default_state=str(status_info.get("state", "idle")),
+                    default_detail="toggled",
+                ),
+            )
+        elif cmd == "CANCEL":
+            if self._on_cancel is None:
+                status_info = self._on_status() if self._on_status is not None else {}
+                self._send_json(
+                    conn,
+                    {
+                        "ok": False,
+                        "command": "CANCEL",
+                        "state": str(status_info.get("state", "idle")),
+                        "detail": "cancel command is not supported by this server",
+                        "extra": status_info,
+                    },
+                )
+                return
+
+            cancel_res = self._on_cancel()
+            status_info = self._on_status() if self._on_status is not None else {}
+            if isinstance(cancel_res, (ControlResponse, dict)):
+                self._send_json(
+                    conn,
+                    self._serialize_callback_response(
+                        cancel_res,
+                        default_command="CANCEL",
+                        default_state=str(status_info.get("state", "idle")),
+                        default_detail="cancelled",
+                    ),
+                )
+            else:
+                self._send_json(
+                    conn,
+                    {
+                        "ok": True,
+                        "command": "CANCEL",
+                        "state": str(status_info.get("state", "idle")),
+                        "detail": "cancelled",
+                        "flush_latency_ms": cancel_res,
+                        "extra": status_info,
+                    },
+                )
         else:
             self._send_json(
                 conn,
                 {
                     "ok": False,
                     "command": cmd,
-                    "detail": f"unsupported command {cmd!r}; expected STOP, PING, or STATUS",
+                    "detail": (
+                        f"unsupported command {cmd!r}; expected STOP, PING, STATUS, "
+                        "TOGGLE [NEXUS|DICTATE], or CANCEL"
+                    ),
                 },
             )
 
@@ -580,8 +706,8 @@ def send_control_command(
     *,
     timeout: float = 2.0,
 ) -> ControlResponse:
-    """Send a JSON-line command (`STOP`, `PING`, or `STATUS`) to the Hushfin control socket."""
-    normalized = command.strip().upper()
+    """Send a JSON-line command (`STOP`, `PING`, `STATUS`, `TOGGLE [NEXUS|DICTATE]`, `CANCEL`)."""
+    normalized = " ".join(command.strip().upper().split())
     try:
         st = os.lstat(socket_path)
     except FileNotFoundError as exc:

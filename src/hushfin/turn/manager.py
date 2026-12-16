@@ -28,6 +28,7 @@ from hushfin.interfaces import (
     TtsProvider,
     TurnState,
 )
+from hushfin.orca.adapter import is_status_query
 from hushfin.security.audit import AuditLogger
 from hushfin.security.redaction import HushfinRedactor
 
@@ -365,24 +366,7 @@ class TurnManager:
         language: LanguageCode | None = None,
     ) -> str:
         active_lang: LanguageCode = language if language is not None else self._language
-        lowered = transcript_text.lower()
-        if self._orca_read is not None and any(
-            kw in lowered
-            for kw in (
-                "status",
-                "waiting",
-                "nexus",
-                "agent",
-                "working",
-                "wartet",
-                "warten",
-                "aufgabe",
-                "aufgaben",
-                "arbeitet",
-                "arbeiten",
-                "offen",
-            )
-        ):
+        if self._orca_read is not None and is_status_query(transcript_text):
             snap = self._orca_read.fetch_status_snapshot(language=active_lang)
             if snap.speech_summary:
                 return snap.speech_summary

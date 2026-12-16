@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "hushfin"
-version = "0.1.0a2"
+version = "0.2.0a1"
 description = "Voice and Wayland perception/control companion for Orca NEXUS."
 readme = "README.md"
 license = "MIT"
@@ -84,6 +84,7 @@ packages = ["src/hushfin"]
 include = [
   "/src",
   "/tests",
+  "/contrib",
   "/README.md",
   "/ARCHITECTURE.md",
   "/ROADMAP.md",

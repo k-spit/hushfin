@@ -1,4 +1,4 @@
-"""Lightweight control client CLI (`hushfin-ctl stop|ping|status`)."""
+"""Lightweight control client CLI (`hushfin-ctl toggle|cancel|stop|ping|status`)."""
 
 from __future__ import annotations
 
@@ -18,7 +18,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="hushfin-ctl",
         description=(
-            "Send local emergency stop, ping, or status queries to a running Hushfin daemon."
+            "Send toggle, cancel, emergency stop, ping, or status commands to a running "
+            "Hushfin daemon."
         ),
     )
     parser.add_argument(
@@ -28,8 +29,14 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "command",
-        choices=("stop", "ping", "status"),
+        choices=("toggle", "cancel", "stop", "ping", "status"),
         help="Control command to send over the user-private Unix domain socket.",
+    )
+    parser.add_argument(
+        "mode",
+        nargs="?",
+        default=None,
+        help="Optional mode for `toggle`: `nexus` (default) or `dictate`.",
     )
     parser.add_argument(
         "--socket",
@@ -52,15 +59,29 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _resolve_wire_command(parser: argparse.ArgumentParser, command: str, mode: str | None) -> str:
+    if command == "toggle":
+        normalized_mode = "nexus" if mode is None else mode.strip().lower()
+        if normalized_mode not in ("nexus", "dictate"):
+            parser.error(
+                f"invalid toggle mode {mode!r}; expected 'nexus' or 'dictate'"
+            )
+        return f"TOGGLE {normalized_mode.upper()}"
+    if mode is not None:
+        parser.error(f"command {command!r} does not accept an extra mode argument ({mode!r})")
+    return command.upper()
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    wire_command = _resolve_wire_command(parser, args.command, args.mode)
     socket_path: Path = args.socket if args.socket is not None else default_control_socket_path()
 
     try:
         response = send_control_command(
             socket_path,
-            args.command.upper(),
+            wire_command,
             timeout=args.timeout,
         )
     except ControlSocketError as exc:
@@ -69,7 +90,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 json.dumps(
                     {
                         "ok": False,
-                        "command": args.command.upper(),
+                        "command": wire_command,
                         "detail": str(exc),
                     }
                 )

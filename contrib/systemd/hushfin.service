@@ -1,0 +1,20 @@
+[Unit]
+Description=Hushfin Warm Voice Daemon for Orca NEXUS
+Documentation=https://github.com/k-spit/hushfin
+After=graphical-session.target pipewire.service pipewire-pulse.service
+Wants=pipewire.service pipewire-pulse.service
+
+[Service]
+Type=simple
+# Adjust ExecStart if hushfin is installed in a virtualenv or custom location.
+# Optional flags: --lang auto --stt-model auto --tts-provider kartoffel --tts-voice m10
+ExecStart=%h/.local/bin/hushfin daemon
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=yes
+
+# Optional: force offline Hugging Face model loading once STT/TTS weights are cached locally.
+# Environment=HF_HUB_OFFLINE=1
+
+[Install]
+WantedBy=default.target

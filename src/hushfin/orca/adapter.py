@@ -41,6 +41,39 @@ _LONG_SHA_RE = re.compile(r"\b[0-9a-fA-F]{12,40}\b")
 _POSIX_PATH_RE = re.compile(r"(?:/[A-Za-z0-9._-]+){2,}")
 _GNOME_ORCA_IMPORT_RE = re.compile(r"(?m)^\s*(?:from\s+orca\b|import\s+orca\b)")
 _GNOME_ORCA_EXEC_RE = re.compile(r"(?:/usr/local/bin/orca|/usr/bin/orca|/bin/orca)(?!-ide)\b")
+_STATUS_PHRASE_RE = re.compile(
+    r"(?i)\b(?:"
+    r"status\s+(?:report|update|check|bitte)|"
+    r"(?:what(?:'s|s|\s+is)|check|show|give\s+me)\s+(?:the\s+|my\s+|nexus(?:'s)?\s+|orca(?:'s)?\s+)?status|"
+    r"(?:wie\s+ist|gib\s+mir|zeig\s+mir|sag\s+mir)\s+(?:der\s+|den\s+)?(?:aktuell\w*\s+)?status|"
+    r"aktuell\w*\s+status|"
+    r"waiting\s+on|waiting\s+for\s+me|needs\s+(?:you|me)|"
+    r"open\s+items?|active\s+work|"
+    r"(?:how\s+many|any|are\s+any)\s+(?:agents?|workers?)|"
+    r"(?:agents?|workers?)\s+(?:working|running|active)|"
+    r"what(?:'s|\s+is)\s+nexus\s+(?:working|waiting)\s+on|"
+    r"wartet|warten\s+auf|rückmeldung|"
+    r"offen\w*\s+(?:aufgabe\w*|element\w*)|"
+    r"welche\s+aufgabe\w*|"
+    r"wie\s+viele\s+(?:worker|agenten)|"
+    r"(?:arbeiten|arbeitet)\s+gerade|"
+    r"(?:worker|agenten)\s+aktiv"
+    r")\b"
+)
+
+
+def is_status_query(text: str) -> bool:
+    """Return True when a voice transcript is a pure local Orca/NEXUS status query."""
+    cleaned = " ".join(text.strip().lower().split())
+    if not cleaned:
+        return False
+    words = [w.strip(".,!?;:\"'()[]{}") for w in cleaned.split()]
+    words = [w for w in words if w]
+    if not words:
+        return False
+    if len(words) <= 5 and "status" in words:
+        return True
+    return _STATUS_PHRASE_RE.search(cleaned) is not None
 
 OrcaCommandRunner = Callable[[list[str], float], subprocess.CompletedProcess[str]]
 
@@ -395,6 +428,11 @@ class OrcaCliReadAdapter:
     @property
     def bot_name(self) -> str:
         return self._bot_name
+
+    @staticmethod
+    def is_status_query(text: str) -> bool:
+        """Return True when a transcript is a pure local status query."""
+        return is_status_query(text)
 
     def resolve_binary(self) -> str:
         """Resolve and validate the `orca-ide` binary path."""

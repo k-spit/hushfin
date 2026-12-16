@@ -69,6 +69,11 @@ class OnnxAsrStt:
     def resolved_model(self) -> str:
         return self._resolved_model
 
+    def preload(self, *, language: LanguageCode = "en") -> str:
+        """Eagerly load the ONNX ASR model into CPU memory and return the resolved model ID."""
+        _adapter, _np, model_id = self._ensure_loaded(language)
+        return model_id
+
     def _ensure_loaded(self, language: LanguageCode) -> tuple[Any, Any, str]:
         try:
             onnx_asr = importlib.import_module("onnx_asr")

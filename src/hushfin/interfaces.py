@@ -21,6 +21,16 @@ class TurnState(StrEnum):
     SPEAKING = "speaking"
 
 
+class DaemonState(StrEnum):
+    """Warm daemon toggle finite state machine states."""
+
+    IDLE = "IDLE"
+    LISTENING_NEXUS = "LISTENING_NEXUS"
+    LISTENING_DICTATE = "LISTENING_DICTATE"
+    PROCESSING = "PROCESSING"
+    SPEAKING = "SPEAKING"
+
+
 @dataclass(frozen=True, slots=True)
 class AudioDevice:
     """Discovered PipeWire audio source or sink."""
