@@ -18,11 +18,15 @@ from hushfin.clipboard.wayland import (
 )
 from hushfin.orca.adapter import UnsafeOrcaBinaryError
 from hushfin.orca.bridge import (
+    MAX_SPEECH_CLEAN_INPUT_CHARS,
+    MAX_SPOKEN_CHARS,
     OrcaBridgeCancelledError,
     OrcaBridgeDisabledError,
     OrcaBridgeError,
     OrcaBridgeTimeoutError,
     OrcaVoiceBridge,
+    _extract_reply_from_check_result,
+    cap_spoken_text,
     clean_for_speech,
     disabled_bridge_message,
     parse_orca_json_output,
@@ -532,3 +536,513 @@ def test_parse_orca_json_output_and_clean_for_speech_markdown() -> None:
     de_spoken = clean_for_speech("Siehe:\n```py\npass\n```\nFertig.", language="de")
     assert "Codeblock ausgelassen." in de_spoken
     assert "pass" not in de_spoken
+
+
+def test_clean_for_speech_redos_bounded_and_non_quadratic() -> None:
+    # Regression for B-1: pathological 50 KB inputs must never trigger quadratic backtracking.
+    mixed_50kb = (
+        "# Heading\n> quote [x ![a]( [a]( **bold** `code` _it_ ~~strike~~\n---\n" * 800
+    )[:50_000]
+    pathological_cases: dict[str, str] = {
+        "unmatched_brackets": "[x" * 25_000,
+        "unmatched_images": "![a](" * 10_000,
+        "unmatched_links": "[a](" * 12_500,
+        "mixed_50kb": mixed_50kb,
+    }
+
+    for label, payload in pathological_cases.items():
+        assert len(payload) == 50_000
+        # Measure small (12.5 KB) vs full (50 KB) to verify non-quadratic scaling.
+        t_small_0 = time.perf_counter()
+        clean_for_speech(payload[:12_500], language="en")
+        small_ms = (time.perf_counter() - t_small_0) * 1000.0
+
+        t_full_0 = time.perf_counter()
+        clean_for_speech(payload, language="en")
+        full_ms = (time.perf_counter() - t_full_0) * 1000.0
+
+        assert full_ms < 250.0, f"{label} took {full_ms:.2f} ms (exceeded 250 ms CI gate)"
+        # Quadratic growth on 4x input would be ~16x; bounded/capped cleaning must stay well under.
+        assert full_ms < max(50.0, small_ms * 6.0), (
+            f"{label} scaled super-linearly: 12.5KB={small_ms:.2f}ms vs 50KB={full_ms:.2f}ms"
+        )
+
+    # Verify input cap truncates beyond MAX_SPEECH_CLEAN_INPUT_CHARS before regex processing.
+    tail_marker = "TAIL_BEYOND_CAP_SENTINEL"
+    oversized = ("Hello world. " * 700) + tail_marker
+    assert len(oversized) > MAX_SPEECH_CLEAN_INPUT_CHARS
+    cleaned_oversized = clean_for_speech(oversized, language="en")
+    assert tail_marker not in cleaned_oversized
+
+    # Normal Markdown links (including balanced parentheses), images, fences, and bold still work.
+    normal = (
+        "Read [Python](https://en.wikipedia.org/wiki/Python_(programming_language)) "
+        "and ![diagram](https://example.org/d.png) with **bold** text.\n"
+        "```python\nprint('secret')\n```\nEnd."
+    )
+    cleaned_normal = clean_for_speech(normal, language="en")
+    assert "Read Python and diagram with bold text." in cleaned_normal
+    assert "Code block omitted." in cleaned_normal
+    assert "https://" not in cleaned_normal
+    assert "print('secret')" not in cleaned_normal
+
+
+def test_extract_reply_real_54_message_batch_sender_and_noise_filtering() -> None:
+    # Regression for NB-1: real Orca check shape with 54 mixed-type messages.
+    messages: list[dict[str, object]] = []
+    for idx in range(50):
+        noise_type = ("worker_done", "status", "escalation")[idx % 3]
+        messages.append(
+            {
+                "id": f"msg_{idx}",
+                "type": noise_type,
+                "from": f"worker:agent_{idx % 4}",
+                "subject": f"Noise {idx}",
+                "body": f"Noise body number {idx} should never be spoken.",
+                "priority": "normal",
+                "payload": {},
+            }
+        )
+    messages.append(
+        {
+            "id": "msg_50",
+            "type": "reply",
+            "from": "bot:NEXUS",
+            "subject": "Earlier reply",
+            "body": "Earlier NEXUS reply.",
+            "priority": "normal",
+            "payload": {},
+        }
+    )
+    messages.append(
+        {
+            "id": "msg_51",
+            "type": "reply",
+            "from": "bot:NEXUS",
+            "subject": "Newest reply",
+            "body": "Newest NEXUS reply.",
+            "priority": "normal",
+            "payload": {},
+        }
+    )
+    messages.append(
+        {
+            "id": "msg_52",
+            "type": "status",
+            "from": "bot:NEXUS",
+            "subject": "Status ping",
+            "body": "Bot status noise should be ignored.",
+            "priority": "low",
+            "payload": {},
+        }
+    )
+    messages.append(
+        {
+            "id": "msg_53",
+            "type": "worker_done",
+            "from": "worker:codex",
+            "subject": "Finished",
+            "body": "Worker finished noise.",
+            "priority": "normal",
+            "payload": {},
+        }
+    )
+    assert len(messages) == 54
+
+    envelope_result = {"messages": messages}
+    selected = _extract_reply_from_check_result(envelope_result, bot_name="NEXUS")
+    assert selected == "Newest NEXUS reply."
+
+    # Case-insensitive `from_handle` matching also works.
+    handle_result = {
+        "messages": [
+            {
+                "id": "m1",
+                "type": "reply",
+                "from_handle": "bot:nexus",
+                "subject": "Reply",
+                "body": "Matched via from_handle.",
+                "priority": "normal",
+                "payload": {},
+            }
+        ]
+    }
+    assert _extract_reply_from_check_result(handle_result, bot_name="NEXUS") == (
+        "Matched via from_handle."
+    )
+
+    # Fallback when no message matches bot sender: newest question/reply/handoff only.
+    fallback_messages = [
+        {
+            "id": "f1",
+            "type": "worker_done",
+            "from": "worker:a",
+            "subject": "done",
+            "body": "Noise 1",
+            "priority": "normal",
+            "payload": {},
+        },
+        {
+            "id": "f2",
+            "type": "question",
+            "from": "worker:b",
+            "subject": "q",
+            "body": "Older question.",
+            "priority": "normal",
+            "payload": {},
+        },
+        {
+            "id": "f3",
+            "type": "handoff",
+            "from": "worker:c",
+            "subject": "h",
+            "body": "Newest handoff.",
+            "priority": "normal",
+            "payload": {},
+        },
+        {
+            "id": "f4",
+            "type": "escalation",
+            "from": "worker:d",
+            "subject": "e",
+            "body": "Escalation noise.",
+            "priority": "high",
+            "payload": {},
+        },
+    ]
+    assert _extract_reply_from_check_result(
+        {"messages": fallback_messages}, bot_name="NEXUS"
+    ) == "Newest handoff."
+
+    # Noise-only batch returns None (never speaks worker_done/escalation/status).
+    noise_only = [
+        {
+            "id": "n1",
+            "type": "worker_done",
+            "from": "worker:a",
+            "subject": "done",
+            "body": "Done.",
+            "priority": "normal",
+            "payload": {},
+        },
+        {
+            "id": "n2",
+            "type": "status",
+            "from": "bot:NEXUS",
+            "subject": "st",
+            "body": "Running.",
+            "priority": "low",
+            "payload": {},
+        },
+        {
+            "id": "n3",
+            "type": "escalation",
+            "from": "worker:b",
+            "subject": "esc",
+            "body": "Blocked.",
+            "priority": "high",
+            "payload": {},
+        },
+    ]
+    assert _extract_reply_from_check_result({"messages": noise_only}, bot_name="NEXUS") is None
+
+
+def test_bridge_spoken_cap_and_full_reply_in_audit_only(tmp_path: Path) -> None:
+    fake_bin = _make_fake_orca_ide(tmp_path / "bin")
+    reply_secret = "ghp_" + "C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8S9t0"
+    redactor = HushfinRedactor(force_fallback=True)
+    audit = AuditLogger(tmp_path / "audit", redactor=redactor)
+
+    long_sentences = [
+        f"Sentence {idx} confirms that milestone check {idx} completed cleanly."
+        for idx in range(1, 30)
+    ]
+    long_reply = " ".join(long_sentences) + f" Secret token {reply_secret} stays redacted."
+    assert len(long_reply) > 1500
+
+    # Real 54-message batch shape with 53 noise messages + 1 long bot:NEXUS reply.
+    batch: list[dict[str, object]] = [
+        {
+            "id": f"noise_{i}",
+            "type": ("worker_done", "status", "escalation")[i % 3],
+            "from": f"worker:w{i % 3}",
+            "subject": f"s{i}",
+            "body": f"Noise message {i} should never be spoken.",
+            "priority": "normal",
+            "payload": {},
+        }
+        for i in range(53)
+    ]
+    batch.append(
+        {
+            "id": "reply_54",
+            "type": "reply",
+            "from": "bot:NEXUS",
+            "subject": "Re: Hushfin voice prompt",
+            "body": long_reply,
+            "priority": "normal",
+            "payload": {},
+        }
+    )
+
+    def _runner(cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+        del timeout
+        if cmd[1:3] == ["orchestration", "run-create"]:
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout=json.dumps({"ok": True, "result": {"run_id": "run_cap"}}), stderr=""
+            )
+        return subprocess.CompletedProcess(
+            cmd, 0, stdout=json.dumps({"ok": True, "result": {"sent": True}}), stderr=""
+        )
+
+    def _popen(cmd: list[str]) -> subprocess.Popen[str]:
+        del cmd
+        payload = json.dumps({"ok": True, "result": {"messages": batch}})
+        return subprocess.Popen(
+            [sys.executable, "-c", f"print({payload!r})"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+
+    bridge = OrcaVoiceBridge(
+        enabled=True,
+        cli_path=str(fake_bin),
+        bot_name="NEXUS",
+        redactor=redactor,
+        audit_logger=audit,
+        runner=_runner,
+        popen_factory=_popen,
+    )
+
+    en_reply = bridge.send_prompt("Summarize the batch", language="en")
+    assert len(en_reply.spoken_text) <= MAX_SPOKEN_CHARS
+    assert en_reply.spoken_text.endswith(". Details are in the chat.")
+    assert "Noise message" not in en_reply.spoken_text
+    assert reply_secret not in en_reply.spoken_text
+    assert reply_secret not in en_reply.raw_reply
+    assert len(en_reply.raw_reply) > 1500
+    assert "Sentence 29" in en_reply.raw_reply
+    assert "Sentence 29" not in en_reply.spoken_text
+
+    de_reply = bridge.send_prompt("Fasse alles zusammen", language="de")
+    assert len(de_reply.spoken_text) <= MAX_SPOKEN_CHARS
+    assert de_reply.spoken_text.endswith(". Details im Chat.")
+
+    # Full redacted reply is preserved in the audit event only.
+    audit_lines = [
+        json.loads(line)
+        for line in audit.log_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert len(audit_lines) == 2
+    first_event = audit_lines[0]["payload"]
+    assert "Sentence 29" in first_event["reply"]
+    assert reply_secret not in first_event["reply"]
+    assert first_event["spoken_text"] == en_reply.spoken_text
+
+    # Also verify cap_spoken_text handles short text and no-punctuation fallback cleanly.
+    assert cap_spoken_text("Short reply.", language="en") == "Short reply."
+    run_on = "word " * 300
+    capped_run_on = cap_spoken_text(run_on, language="en")
+    assert len(capped_run_on) <= MAX_SPOKEN_CHARS
+    assert capped_run_on.endswith("... Details are in the chat.")
+
+
+def test_bridge_no_duplicate_resend_on_non_stale_errors(tmp_path: Path) -> None:
+    # Regression for NB-3: only recreate Run and resend on explicit missing/closed/unknown Run.
+    fake_bin = _make_fake_orca_ide(tmp_path / "bin")
+    run_creates = 0
+    send_calls = 0
+    send_mode = "ok"
+
+    def _runner(cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+        nonlocal run_creates, send_calls
+        if cmd[1:3] == ["orchestration", "run-create"]:
+            run_creates += 1
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                stdout=json.dumps({"ok": True, "result": {"run_id": f"run_{run_creates}"}}),
+                stderr="",
+            )
+        if cmd[1:3] == ["orchestration", "send"]:
+            send_calls += 1
+            if send_mode == "ok":
+                return subprocess.CompletedProcess(
+                    cmd, 0, stdout=json.dumps({"ok": True, "result": {"sent": True}}), stderr=""
+                )
+            if send_mode == "bad_json":
+                return subprocess.CompletedProcess(cmd, 0, stdout="<<<not valid json>>>", stderr="")
+            if send_mode == "timeout":
+                raise subprocess.TimeoutExpired(cmd=cmd, timeout=timeout)
+            if send_mode == "generic_error":
+                return subprocess.CompletedProcess(
+                    cmd,
+                    1,
+                    stdout=json.dumps(
+                        {"ok": False, "error": {"code": "INTERNAL_ERROR", "message": "upstream"}}
+                    ),
+                    stderr="",
+                )
+            if send_mode == "run_not_found_once":
+                if send_calls == 5:
+                    return subprocess.CompletedProcess(
+                        cmd,
+                        1,
+                        stdout=json.dumps(
+                            {
+                                "ok": False,
+                                "error": {
+                                    "code": "RUN_NOT_FOUND",
+                                    "message": "Run run_1 does not exist",
+                                },
+                            }
+                        ),
+                        stderr="",
+                    )
+                return subprocess.CompletedProcess(
+                    cmd, 0, stdout=json.dumps({"ok": True, "result": {"sent": True}}), stderr=""
+                )
+        raise AssertionError(f"Unexpected cmd: {cmd}")
+
+    def _popen(cmd: list[str]) -> subprocess.Popen[str]:
+        del cmd
+        payload = json.dumps(
+            {
+                "ok": True,
+                "result": {
+                    "messages": [
+                        {
+                            "id": "m1",
+                            "type": "reply",
+                            "from": "bot:NEXUS",
+                            "subject": "ok",
+                            "body": "All good.",
+                            "priority": "normal",
+                            "payload": {},
+                        }
+                    ]
+                },
+            }
+        )
+        return subprocess.Popen(
+            [sys.executable, "-c", f"print({payload!r})"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+
+    bridge = OrcaVoiceBridge(
+        enabled=True,
+        cli_path=str(fake_bin),
+        runner=_runner,
+        popen_factory=_popen,
+    )
+
+    # Prime cached run_1.
+    r1 = bridge.send_prompt("First prompt")
+    assert r1.run_id == "run_1"
+    assert run_creates == 1
+    assert send_calls == 1
+
+    # 1. Malformed JSON after send MUST NOT resend.
+    send_mode = "bad_json"
+    with pytest.raises(OrcaBridgeError, match="parse JSON"):
+        bridge.send_prompt("Prompt with parse failure")
+    assert send_calls == 2
+    assert run_creates == 1
+
+    # 2. Timeout during send MUST NOT resend.
+    send_mode = "timeout"
+    with pytest.raises(OrcaBridgeError, match="Failed executing"):
+        bridge.send_prompt("Prompt with timeout")
+    assert send_calls == 3
+    assert run_creates == 1
+
+    # 3. Non-stale Orca error code MUST NOT resend.
+    send_mode = "generic_error"
+    with pytest.raises(OrcaBridgeError, match="INTERNAL_ERROR"):
+        bridge.send_prompt("Prompt with generic error")
+    assert send_calls == 4
+    assert run_creates == 1
+
+    # 4. Explicit RUN_NOT_FOUND DOES recreate the Run and retry once.
+    send_mode = "run_not_found_once"
+    r2 = bridge.send_prompt("Prompt after run expired")
+    assert r2.run_id == "run_2"
+    assert run_creates == 2
+    assert send_calls == 6
+
+
+def test_wayland_clipboard_default_runner_captures_redacted_stderr_without_hanging(
+    tmp_path: Path,
+) -> None:
+    # Regression for N-1: real default runner must not hang when wl-copy forks a daemon child
+    # keeping stderr open, AND must capture bounded, redacted stderr on non-zero exit.
+    pid_file = tmp_path / "grandchild.pid"
+    forking_wl_copy = tmp_path / "fake-wl-copy-fork"
+    forking_wl_copy.write_text(
+        f"#!{sys.executable}\n"
+        "import subprocess, sys\n"
+        "data = sys.stdin.buffer.read()\n"
+        "assert data == b'hello wayland'\n"
+        "child = subprocess.Popen(\n"
+        "    [sys.executable, '-c', 'import time; time.sleep(2.0)'],\n"
+        "    stdin=subprocess.DEVNULL,\n"
+        "    stdout=subprocess.DEVNULL,\n"
+        "    stderr=None,\n"
+        ")\n"
+        f"open({str(pid_file)!r}, 'w', encoding='utf-8').write(str(child.pid))\n"
+        "sys.exit(0)\n",
+        encoding="utf-8",
+    )
+    forking_wl_copy.chmod(0o755)
+
+    clip_ok = WaylandClipboard(
+        redactor=HushfinRedactor(force_fallback=True),
+        wl_copy_binary=str(forking_wl_copy),
+        timeout=3.0,
+    )
+    t0 = time.perf_counter()
+    res = clip_ok.copy_text("hello wayland")
+    elapsed = time.perf_counter() - t0
+    try:
+        assert res.copied_text == "hello wayland"
+        assert elapsed < 1.0, f"default runner hung on forked child stderr ({elapsed:.2f}s)"
+    finally:
+        if pid_file.exists():
+            import os
+            import signal
+
+            try:
+                os.kill(int(pid_file.read_text(encoding="utf-8").strip()), signal.SIGTERM)
+            except (OSError, ValueError):
+                pass
+
+    # Failing wl-copy with secret + >4 KB stderr produces bounded, redacted ClipboardError.
+    secret = "ghp_" + "D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8s9T0u1"
+    failing_wl_copy = tmp_path / "fake-wl-copy-fail"
+    failing_wl_copy.write_text(
+        f"#!{sys.executable}\n"
+        "import sys\n"
+        "sys.stdin.buffer.read()\n"
+        f"sys.stderr.write('Failed to connect to compositor with {secret} ' + 'x' * 16384)\n"
+        "sys.stderr.flush()\n"
+        "sys.exit(1)\n",
+        encoding="utf-8",
+    )
+    failing_wl_copy.chmod(0o755)
+
+    clip_fail = WaylandClipboard(
+        redactor=HushfinRedactor(force_fallback=True),
+        wl_copy_binary=str(failing_wl_copy),
+        timeout=3.0,
+    )
+    with pytest.raises(ClipboardError) as exc_info:
+        clip_fail.copy_text("hello")
+    err_text = str(exc_info.value)
+    assert "Failed to connect to compositor" in err_text
+    assert secret not in err_text
+    assert "[REDACTED:" in err_text
+    assert len(err_text) < 5000

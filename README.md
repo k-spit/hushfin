@@ -115,7 +115,14 @@ Because GNOME 46 on Ubuntu 24.04 does not expose the `GlobalShortcuts` Wayland p
 | Cancel / Abort Active Turn | `hushfin-ctl cancel` | `Super+Shift+Escape` |
 | Emergency Local Audio Stop | `hushfin-ctl stop` | `Super+Ctrl+Escape` |
 
-> **Dictation & Clipboard Safety:** Dictation mode pipes UTF-8 text strictly to `wl-copy` via `stdin` (never via CLI `argv` or a shell) and applies `mcp-cordon` secret redaction by default (`redact_dictation = true`). Install `wl-clipboard` for `wl-copy`. Desktop notifications (`notify-send --app-name=Hushfin`) are opt-in (`desktop_notifications = false` by default) and always pass only a short, redacted summary.
+To surface visible feedback in GNOME when the daemon is stopped (instead of a silent exit code `1`), wrap the shortcut command with `notify-send` (replace `/path/to/hushfin-ctl` if it is not on your desktop session `PATH`):
+
+```bash
+sh -c 'hushfin-ctl toggle nexus || notify-send --app-name=Hushfin Hushfin "daemon not running"'
+sh -c '/path/to/hushfin-ctl toggle dictate || notify-send --app-name=Hushfin Hushfin "daemon not running"'
+```
+
+> **Dictation & Clipboard Safety:** Dictation mode pipes UTF-8 text strictly to `wl-copy` via `stdin` (never via CLI `argv` or a shell) and applies `mcp-cordon` secret redaction by default (`redact_dictation = true`). Install `wl-clipboard` for `wl-copy`. By default, dictation audit events record only metadata (`copied`, `redacted`, `char_count`, `notified`) and omit dictated text (`audit_dictation_text = false`); set `audit_dictation_text = true` only if you explicitly want redacted dictation transcripts in the local `0600` audit log. Desktop notifications (`notify-send --app-name=Hushfin`) are opt-in (`desktop_notifications = false` by default) and always pass only a short, redacted summary.
 
 #### Configuration & Opt-In Orca NEXUS Voice Prompt Bridge (`~/.config/hushfin/config.toml`)
 
@@ -131,12 +138,13 @@ orca_reply_timeout_s = 90.0      # Range: 1.0 .. 600.0 seconds
 max_capture_seconds = 120.0      # Range: 5.0 .. 600.0 seconds (bounded capture auto-stop)
 audio_cues = true                # Pure-stdlib 24 kHz audio state chimes
 redact_dictation = true          # Redact secrets via mcp-cordon before wl-copy
+audit_dictation_text = false     # Privacy default: log dictation metadata only (no text)
 desktop_notifications = false    # Opt-in best-effort notify-send on dictation copy
 ```
 
 #### `systemd --user` Service Setup
 
-A portable user unit template is included at [`contrib/systemd/hushfin.service`](contrib/systemd/hushfin.service) (uses `%h/.local/bin/hushfin` with no hardcoded user paths):
+A portable user unit template is included at [`contrib/systemd/hushfin.service`](contrib/systemd/hushfin.service) (bound to `graphical-session.target` so `WAYLAND_DISPLAY` and PipeWire are available, with `TimeoutStartSec=120`, `Environment=HF_HUB_OFFLINE=1`, and `%h/.local/bin/hushfin` with no hardcoded user paths):
 
 ```bash
 mkdir -p ~/.config/systemd/user
@@ -144,6 +152,14 @@ cp contrib/systemd/hushfin.service ~/.config/systemd/user/hushfin.service
 systemctl --user daemon-reload
 systemctl --user enable --now hushfin.service
 systemctl --user status hushfin.service
+```
+
+If Hushfin is installed in a virtualenv (or if you want to pass model flags), add a `systemd --user` drop-in override with `systemctl --user edit hushfin`:
+
+```ini
+[Service]
+ExecStart=
+ExecStart=%h/path/to/hushfin/.venv/bin/hushfin daemon --lang auto --stt-model auto --tts-provider kartoffel --tts-voice m10
 ```
 
 ### Diagnostics, Status, PTT Listen & Benchmarks

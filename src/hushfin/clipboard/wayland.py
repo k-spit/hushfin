@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import shutil
 import subprocess
+import tempfile
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Protocol, runtime_checkable
 
 from hushfin.interfaces import Redactor
 from hushfin.security.redaction import HushfinRedactor
+
+_MAX_STDERR_BYTES = 4096
 
 
 class ClipboardError(RuntimeError):
@@ -48,15 +51,37 @@ def _default_clipboard_runner(
     stdin_bytes: bytes | None,
     timeout: float,
 ) -> subprocess.CompletedProcess[bytes]:
-    # Close stdout/stderr to DEVNULL so wl-copy's forked Wayland selection daemon never
-    # holds an inherited pipe open and blocks subprocess.run() until timeout.
-    return subprocess.run(
-        args,
-        input=stdin_bytes,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        timeout=timeout,
-        check=False,
+    # Redirect stdout to DEVNULL and stderr to an unlinked private temporary file (never a PIPE)
+    # so wl-copy's forked Wayland selection daemon cannot hold an inherited pipe open and block
+    # subprocess.run() until timeout, while still capturing bounded stderr on non-zero exit.
+    with tempfile.TemporaryFile() as err_file:
+        if stdin_bytes is None:
+            proc = subprocess.run(
+                args,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=err_file,
+                timeout=timeout,
+                check=False,
+            )
+        else:
+            proc = subprocess.run(
+                args,
+                input=stdin_bytes,
+                stdout=subprocess.DEVNULL,
+                stderr=err_file,
+                timeout=timeout,
+                check=False,
+            )
+        stderr_bytes = b""
+        if proc.returncode != 0:
+            err_file.seek(0)
+            stderr_bytes = err_file.read(_MAX_STDERR_BYTES)
+    return subprocess.CompletedProcess(
+        proc.args,
+        proc.returncode,
+        stdout=b"",
+        stderr=stderr_bytes,
     )
 
 

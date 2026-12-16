@@ -88,6 +88,7 @@ class HushfinConfig:
     max_capture_seconds: float = 120.0
     audio_cues: bool = True
     redact_dictation: bool = True
+    audit_dictation_text: bool = False
     desktop_notifications: bool = False
     tts_provider: TtsProviderName = "auto"
     tts_model_path: Path | None = None
@@ -124,6 +125,7 @@ class HushfinConfig:
         )
         _as_bool(self.audio_cues, "audio_cues")
         _as_bool(self.redact_dictation, "redact_dictation")
+        _as_bool(self.audit_dictation_text, "audit_dictation_text")
         _as_bool(self.desktop_notifications, "desktop_notifications")
         if self.tts_provider not in VALID_TTS_PROVIDERS:
             raise ValueError(
@@ -264,6 +266,11 @@ def load_config(
         if "redact_dictation" in section
         else True
     )
+    audit_dictation_text = (
+        _as_bool(section["audit_dictation_text"], "audit_dictation_text")
+        if "audit_dictation_text" in section
+        else False
+    )
     desktop_notifications = (
         _as_bool(section["desktop_notifications"], "desktop_notifications")
         if "desktop_notifications" in section
@@ -316,6 +323,7 @@ def load_config(
         max_capture_seconds=max_capture_seconds,
         audio_cues=audio_cues,
         redact_dictation=redact_dictation,
+        audit_dictation_text=audit_dictation_text,
         desktop_notifications=desktop_notifications,
         tts_provider=tts_provider,
         tts_model_path=tts_model_path,

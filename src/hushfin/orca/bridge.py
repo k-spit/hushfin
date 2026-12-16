@@ -27,23 +27,86 @@ from hushfin.security.redaction import HushfinRedactor
 
 PopenTextFactory = Callable[..., subprocess.Popen[str]]
 
-_MD_IMAGE_RE = re.compile(r"!\[([^\]]*)\]\([^)]+\)")
-_MD_LINK_RE = re.compile(r"\[([^\]]+)\]\([^)]+\)")
-_MD_HEADING_RE = re.compile(r"(?m)^\s{0,3}#{1,6}\s+")
-_MD_BLOCKQUOTE_RE = re.compile(r"(?m)^\s*>\s?")
-_MD_HR_RE = re.compile(r"(?m)^\s*(?:[-*_]\s*){3,}$")
-_MD_BULLET_RE = re.compile(r"(?m)^\s*[-*+]\s+")
-_MD_INLINE_CODE_RE = re.compile(r"`([^`\n]+)`")
-_MD_BOLD_STAR_RE = re.compile(r"\*\*([^\n*]+)\*\*")
-_MD_BOLD_UNDER_RE = re.compile(r"(?<!\w)__([^\n_]+)__(?!\w)")
-_MD_ITALIC_STAR_RE = re.compile(r"(?<!\*)\*([^\n*]+)\*(?!\*)")
-_MD_ITALIC_UNDER_RE = re.compile(r"(?<!\w)_([^\n_]+)_(?!\w)")
-_MD_STRIKE_RE = re.compile(r"~~([^\n~]+)~~")
-_FENCE_LINE_RE = re.compile(r"^\s*(`{3,}|~{3,})")
+MAX_SPEECH_CLEAN_INPUT_CHARS = 8000
+MAX_SPOKEN_CHARS = 700
+
+_MD_IMAGE_RE = re.compile(
+    r"!\[([^\]\[\n]{0,200})\]\([^()\s]{1,1800}(?:\([^()\s]{0,200}\)[^()\s]{0,200})?\)"
+)
+_MD_LINK_RE = re.compile(
+    r"\[([^\]\[\n]{1,200})\]\([^()\s]{1,1800}(?:\([^()\s]{0,200}\)[^()\s]{0,200})?\)"
+)
+_MD_HEADING_RE = re.compile(r"(?m)^[ \t]{0,3}#{1,6}[ \t]+")
+_MD_BLOCKQUOTE_RE = re.compile(r"(?m)^[ \t]*>[ \t]?")
+_MD_HR_RE = re.compile(r"(?m)^[ \t]{0,3}(?:[-*_][ \t]*){3,200}$")
+_MD_BULLET_RE = re.compile(r"(?m)^[ \t]*[-*+][ \t]+")
+_MD_INLINE_CODE_RE = re.compile(r"`([^`\n]{1,500})`")
+_MD_BOLD_STAR_RE = re.compile(r"\*\*([^\n*]{1,500})\*\*")
+_MD_BOLD_UNDER_RE = re.compile(r"(?<!\w)__([^\n_]{1,500})__(?!\w)")
+_MD_ITALIC_STAR_RE = re.compile(r"(?<!\*)\*([^\n*]{1,500})\*(?!\*)")
+_MD_ITALIC_UNDER_RE = re.compile(r"(?<!\w)_([^\n_]{1,500})_(?!\w)")
+_MD_STRIKE_RE = re.compile(r"~~([^\n~]{1,500})~~")
+_FENCE_LINE_RE = re.compile(r"^[ \t]*(`{3,}|~{3,})")
+_SENTENCE_END_RE = re.compile(r"[.!?](?:\s|$)")
+
+_NOISE_MESSAGE_TYPES: frozenset[str] = frozenset({"worker_done", "escalation", "status"})
+_REPLY_MESSAGE_TYPES: frozenset[str] = frozenset({"question", "reply", "handoff"})
+_STALE_RUN_ERROR_CODES: frozenset[str] = frozenset(
+    {
+        "run_not_found",
+        "run_closed",
+        "unknown_run",
+        "run_expired",
+        "invalid_run",
+        "run_ended",
+        "run_completed",
+        "run_archived",
+        "missing_run",
+    }
+)
+_STALE_RUN_CODE_TOKENS: tuple[str, ...] = (
+    "not_found",
+    "missing",
+    "closed",
+    "unknown",
+    "expired",
+    "ended",
+    "completed",
+    "archived",
+    "invalid",
+    "gone",
+)
+_STALE_RUN_MESSAGE_PHRASES: tuple[str, ...] = (
+    "not found",
+    "does not exist",
+    "doesn't exist",
+    "unknown run",
+    "missing run",
+    "no such run",
+    "invalid run",
+    "run closed",
+    "is closed",
+    "already closed",
+    "has closed",
+    "expired",
+    "has ended",
+    "already ended",
+)
 
 
 class OrcaBridgeError(OrcaAdapterError):
     """Base error for opt-in Orca NEXUS voice prompt forwarding."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        error_code: str | None = None,
+        error_message: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.error_code = error_code
+        self.error_message = error_message
 
 
 class OrcaBridgeDisabledError(OrcaBridgeError):
@@ -114,13 +177,19 @@ def _strip_fenced_code_blocks(text: str, *, notice: str) -> str:
     return "\n".join(out)
 
 
-def clean_for_speech(text: str, *, language: LanguageCode = "en") -> str:
-    """Convert Markdown text into clean, natural spoken prose."""
+def clean_for_speech(
+    text: str,
+    *,
+    language: LanguageCode = "en",
+    max_input_chars: int = MAX_SPEECH_CLEAN_INPUT_CHARS,
+) -> str:
+    """Convert Markdown text into clean, natural spoken prose in bounded linear time."""
     if not text or not text.strip():
         return ""
 
+    bounded_text = text[: max(1, int(max_input_chars))] if len(text) > max_input_chars else text
     code_notice = "Codeblock ausgelassen." if language == "de" else "Code block omitted."
-    cleaned = _strip_fenced_code_blocks(text, notice=code_notice)
+    cleaned = _strip_fenced_code_blocks(bounded_text, notice=code_notice)
     cleaned = _MD_IMAGE_RE.sub(lambda m: m.group(1).strip(), cleaned)
     cleaned = _MD_LINK_RE.sub(lambda m: m.group(1).strip(), cleaned)
     cleaned = _MD_HR_RE.sub(" ", cleaned)
@@ -138,6 +207,85 @@ def clean_for_speech(text: str, *, language: LanguageCode = "en") -> str:
     # Normalize lines into single-spaced spoken prose.
     cleaned = " ".join(cleaned.split()).strip()
     return cleaned
+
+
+def _spoken_truncation_suffix(language: LanguageCode = "en") -> str:
+    if language == "de":
+        return "Details im Chat."
+    return "Details are in the chat."
+
+
+def cap_spoken_text(
+    text: str,
+    *,
+    language: LanguageCode = "en",
+    max_chars: int = MAX_SPOKEN_CHARS,
+    force_suffix: bool = False,
+) -> str:
+    """Cap spoken prose to ~`max_chars` at a sentence boundary with a localized chat notice."""
+    cleaned = " ".join(text.split()).strip()
+    if not cleaned:
+        return ""
+
+    suffix = _spoken_truncation_suffix(language)
+    if len(cleaned) <= max_chars and not force_suffix:
+        return cleaned
+
+    if len(cleaned) <= max_chars and force_suffix:
+        if cleaned.endswith(suffix):
+            return cleaned
+        if len(cleaned) + 1 + len(suffix) <= max_chars:
+            return f"{cleaned} {suffix}"
+
+    budget = max(1, max_chars - len(suffix) - 1)
+    window = cleaned[:budget]
+    min_cut = max(1, budget // 3)
+
+    sentence_cut = -1
+    for match in _SENTENCE_END_RE.finditer(window):
+        end_idx = match.start() + 1
+        if end_idx >= min_cut:
+            sentence_cut = end_idx
+    if (
+        sentence_cut == -1
+        and len(cleaned) > budget
+        and cleaned[budget].isspace()
+        and window
+        and window[-1] in ".!?"
+        and len(window) >= min_cut
+    ):
+        sentence_cut = len(window)
+
+    if sentence_cut > 0:
+        prefix = window[:sentence_cut].rstrip()
+        return f"{prefix} {suffix}"
+
+    ellipsis = "..."
+    word_budget = max(1, budget - len(ellipsis))
+    word_window = cleaned[:word_budget]
+    space_idx = word_window.rfind(" ")
+    if space_idx >= max(1, word_budget // 3):
+        prefix = word_window[:space_idx].rstrip(" ,;:-")
+    else:
+        prefix = word_window.rstrip(" ,;:-")
+    if not prefix:
+        prefix = word_window.strip()
+    return f"{prefix}{ellipsis} {suffix}"
+
+
+def _is_stale_run_error(exc: OrcaBridgeError) -> bool:
+    """Return True only when an Orca JSON error envelope indicates a missing/closed/unknown Run."""
+    if exc.error_code is None and exc.error_message is None:
+        return False
+    code = (exc.error_code or "").strip().lower()
+    msg = (exc.error_message or "").strip().lower()
+    if code in _STALE_RUN_ERROR_CODES:
+        return True
+    if "run" in code and any(tok in code for tok in _STALE_RUN_CODE_TOKENS):
+        return True
+    if "run" in msg and any(phrase in msg for phrase in _STALE_RUN_MESSAGE_PHRASES):
+        return True
+    return False
 
 
 def _is_keepalive_object(obj: Any) -> bool:
@@ -214,8 +362,50 @@ def _extract_message_text(entry: Any) -> str:
     return ""
 
 
-def _extract_reply_from_check_result(result: dict[str, Any]) -> str | None:
-    """Extract reply text from `orchestration check --wait --json` result shapes."""
+def _extract_message_type(entry: Any) -> str:
+    if not isinstance(entry, dict):
+        return ""
+    raw_type = entry.get("type")
+    if isinstance(raw_type, str) and raw_type.strip():
+        return raw_type.strip().lower()
+    payload = entry.get("payload")
+    if isinstance(payload, dict):
+        nested = payload.get("type")
+        if isinstance(nested, str) and nested.strip():
+            return nested.strip().lower()
+    return ""
+
+
+def _extract_message_sender(entry: Any) -> str:
+    if not isinstance(entry, dict):
+        return ""
+    for key in ("from", "from_handle"):
+        val = entry.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    payload = entry.get("payload")
+    if isinstance(payload, dict):
+        for key in ("from", "from_handle"):
+            val = payload.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    return ""
+
+
+def _sender_matches_bot(sender: str, bot_name: str) -> bool:
+    sender_norm = sender.strip().lower()
+    bot_norm = bot_name.strip().lower()
+    if not sender_norm or not bot_norm:
+        return False
+    return sender_norm == f"bot:{bot_norm}" or bot_norm in sender_norm
+
+
+def _extract_reply_from_check_result(
+    result: dict[str, Any],
+    *,
+    bot_name: str | None = None,
+) -> str | None:
+    """Select the single newest relevant reply from `orchestration check --wait --json` output."""
     candidates: list[Any] = []
     for container_key in ("messages", "deliveries", "items", "inbox"):
         items = result.get(container_key)
@@ -240,14 +430,37 @@ def _extract_reply_from_check_result(result: dict[str, Any]) -> str | None:
                 else:
                     candidates.append(entry)
 
-    extracted: list[str] = []
+    parsed_entries: list[tuple[str, str, str]] = []
     for entry in candidates:
         text = _extract_message_text(entry)
         if text:
-            extracted.append(text)
-    if extracted:
-        return "\n\n".join(extracted)
+            parsed_entries.append(
+                (_extract_message_sender(entry), _extract_message_type(entry), text)
+            )
 
+    if parsed_entries:
+        # 1. Prefer the newest non-noise message whose sender matches the configured bot.
+        if bot_name:
+            for sender, msg_type, text in reversed(parsed_entries):
+                if msg_type in _NOISE_MESSAGE_TYPES:
+                    continue
+                if _sender_matches_bot(sender, bot_name):
+                    return text
+
+        # 2. Fall back to the newest message of conversational reply types (never the whole batch).
+        for _sender, msg_type, text in reversed(parsed_entries):
+            if msg_type in _REPLY_MESSAGE_TYPES:
+                return text
+
+        # 3. Minimal untyped/senderless payload compatibility (single newest entry only).
+        for sender, msg_type, text in reversed(parsed_entries):
+            if not sender and not msg_type:
+                return text
+
+        return None
+
+    if _extract_message_type(result) in _NOISE_MESSAGE_TYPES:
+        return None
     direct = _extract_message_text(result)
     return direct if direct else None
 
@@ -373,7 +586,11 @@ class OrcaVoiceBridge:
             if isinstance(err, dict):
                 code = self._redact_err(str(err.get("code", "error")))
                 msg = self._redact_err(str(err.get("message", "unknown error")))
-                raise OrcaBridgeError(f"Orca CLI error ({code}): {msg}")
+                raise OrcaBridgeError(
+                    f"Orca CLI error ({code}): {msg}",
+                    error_code=code,
+                    error_message=msg,
+                )
             raise OrcaBridgeError(f"Orca CLI returned ok=false (rc={proc.returncode}).")
 
         result = envelope.get("result")
@@ -570,7 +787,11 @@ class OrcaVoiceBridge:
             if isinstance(err, dict):
                 code = self._redact_err(str(err.get("code", "error")))
                 msg = self._redact_err(str(err.get("message", "unknown error")))
-                raise OrcaBridgeError(f"Orca CLI error ({code}): {msg}")
+                raise OrcaBridgeError(
+                    f"Orca CLI error ({code}): {msg}",
+                    error_code=code,
+                    error_message=msg,
+                )
             raise OrcaBridgeError(f"Orca `check --wait` returned ok=false (rc={proc.returncode}).")
 
         result = envelope.get("result")
@@ -611,10 +832,10 @@ class OrcaVoiceBridge:
         try:
             try:
                 self._send_to_run(binary, run_id, body_path)
-            except OrcaBridgeError:
-                if not had_cached_run:
+            except OrcaBridgeError as exc:
+                if not had_cached_run or not _is_stale_run_error(exc):
                     raise
-                # Cached Run may have been closed or reset; lazily recreate once and retry.
+                # Cached Run was explicitly reported missing/closed/unknown; recreate once.
                 run_id = self._ensure_run_id(binary, force_new=True)
                 self._send_to_run(binary, run_id, body_path)
         finally:
@@ -624,16 +845,23 @@ class OrcaVoiceBridge:
             raise OrcaBridgeCancelledError("Orca bridge cancelled after send.")
 
         check_result = self._wait_for_reply(binary, run_id, cancel_event=cancel_event)
-        extracted = _extract_reply_from_check_result(check_result)
+        extracted = _extract_reply_from_check_result(check_result, bot_name=self._bot_name)
         if not extracted:
             raise OrcaBridgeTimeoutError(
                 f"No reply message received from {self._bot_name} within "
                 f"{self._reply_timeout_s:.1f}s."
             )
 
-        # Defensively redact raw reply AND speech-cleaned text.
+        # Defensively redact raw reply AND speech-cleaned text; cap spoken prose for TTS.
         reply_redaction = self._redactor.redact_text(extracted)
+        was_input_truncated = len(reply_redaction.text) > MAX_SPEECH_CLEAN_INPUT_CHARS
         spoken = clean_for_speech(reply_redaction.text, language=language)
+        spoken = cap_spoken_text(
+            spoken,
+            language=language,
+            max_chars=MAX_SPOKEN_CHARS,
+            force_suffix=was_input_truncated,
+        )
         spoken_redaction = self._redactor.redact_text(spoken)
 
         elapsed_ms = (time.perf_counter() - t0) * 1000.0

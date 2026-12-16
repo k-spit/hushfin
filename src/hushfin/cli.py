@@ -705,6 +705,7 @@ def _cmd_daemon(
         keep_audio=config.keep_audio,
         max_capture_seconds=config.max_capture_seconds,
         audio_cues=config.audio_cues,
+        audit_dictation_text=config.audit_dictation_text,
         orca_prompt_bridge=config.orca_prompt_bridge,
         preload=not no_preload,
         dry_run=dry_run,

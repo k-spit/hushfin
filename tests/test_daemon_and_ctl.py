@@ -830,6 +830,7 @@ def test_config_m2_fields_defaults_overrides_and_validation(tmp_path: Path) -> N
     assert defaults.max_capture_seconds == pytest.approx(120.0)
     assert defaults.audio_cues is True
     assert defaults.redact_dictation is True
+    assert defaults.audit_dictation_text is False
     assert defaults.desktop_notifications is False
 
     toml_path = cfg_home / "hushfin" / "config.toml"
@@ -841,6 +842,7 @@ def test_config_m2_fields_defaults_overrides_and_validation(tmp_path: Path) -> N
         "max_capture_seconds = 60\n"
         "audio_cues = false\n"
         "redact_dictation = false\n"
+        "audit_dictation_text = true\n"
         "desktop_notifications = true\n",
         encoding="utf-8",
     )
@@ -851,6 +853,7 @@ def test_config_m2_fields_defaults_overrides_and_validation(tmp_path: Path) -> N
     assert loaded.max_capture_seconds == pytest.approx(60.0)
     assert loaded.audio_cues is False
     assert loaded.redact_dictation is False
+    assert loaded.audit_dictation_text is True
     assert loaded.desktop_notifications is True
 
     invalid_cases = [
@@ -867,6 +870,8 @@ def test_config_m2_fields_defaults_overrides_and_validation(tmp_path: Path) -> N
         "max_capture_seconds = false\n",
         'audio_cues = "true"\n',
         "redact_dictation = 1\n",
+        'audit_dictation_text = "true"\n',
+        "audit_dictation_text = 1\n",
         "desktop_notifications = 0\n",
     ]
     for bad_toml in invalid_cases:
@@ -879,6 +884,8 @@ def test_config_m2_fields_defaults_overrides_and_validation(tmp_path: Path) -> N
         HushfinConfig(orca_reply_timeout_s=float("nan"))
     with pytest.raises(ValueError, match="max_capture_seconds"):
         HushfinConfig(max_capture_seconds=2.0)
+    with pytest.raises(ValueError, match="audit_dictation_text"):
+        HushfinConfig(audit_dictation_text="yes")  # type: ignore[arg-type]
 
 
 def test_doctor_json_includes_clipboard_daemon_and_prompt_bridge(
@@ -954,6 +961,89 @@ def test_cli_daemon_parser_flags_and_systemd_service_template(tmp_path: Path) ->
     service_file = Path(__file__).resolve().parents[1] / "contrib" / "systemd" / "hushfin.service"
     assert service_file.is_file()
     content = service_file.read_text(encoding="utf-8")
-    assert "%h/.local/bin/hushfin daemon" in content
-    assert "HF_HUB_OFFLINE=1" in content
+    lines = [line.strip() for line in content.splitlines()]
+    assert "PartOf=graphical-session.target" in lines
+    assert "After=graphical-session.target pipewire.service pipewire-pulse.service" in lines
+    assert "WantedBy=graphical-session.target" in lines
+    assert "TimeoutStartSec=120" in lines
+    assert "Environment=HF_HUB_OFFLINE=1" in lines
+    assert "ExecStart=%h/.local/bin/hushfin daemon" in lines
     assert ("/" + "home/") not in content
+
+
+def test_daemon_dictate_audit_text_privacy_default_and_opt_in(tmp_path: Path) -> None:
+    # Regression for NB-5: dictation text is omitted from audit logs unless opted in.
+    secret = "ghp_" + "E5f6G7h8I9j0K1l2M3n4O5p6Q7r8S9t0U1v2"
+    private_phrase = "Private journal entry about dentist appointment"
+    redactor = HushfinRedactor(force_fallback=True)
+
+    # 1. Default (`audit_dictation_text=False`): log metadata only, no text field.
+    audio_default = _ControlledAudioIO()
+    audit_default = AuditLogger(tmp_path / "audit_default", redactor=redactor)
+    clipboard_default = DryRunClipboard(redactor=redactor, redact_dictation=True)
+    daemon_default = HushfinDaemon(
+        audio=audio_default,
+        stt=MockStt((f"{private_phrase} {secret}",)),
+        tts=MockTts(),
+        redactor=redactor,
+        audit_logger=audit_default,
+        clipboard=clipboard_default,
+        audio_cues=False,
+    )
+    assert daemon_default.handle_toggle("dictate").ok is True
+    assert audio_default.capture_started.wait(timeout=1.0) is True
+    assert daemon_default.handle_toggle("dictate").ok is True
+    assert daemon_default.wait_for_idle(timeout=2.0) is True
+
+    default_raw = audit_default.log_path.read_text(encoding="utf-8")
+    assert private_phrase not in default_raw
+    assert secret not in default_raw
+    default_events = [json.loads(line) for line in default_raw.splitlines() if line.strip()]
+    assert len(default_events) == 1
+    assert default_events[0]["event_type"] == "daemon_dictate"
+    assert set(default_events[0]["payload"].keys()) == {
+        "copied",
+        "redacted",
+        "char_count",
+        "notified",
+    }
+    assert default_events[0]["payload"]["copied"] is True
+    assert default_events[0]["payload"]["redacted"] is True
+    assert default_events[0]["payload"]["char_count"] > 0
+    assert default_events[0]["payload"]["notified"] is False
+
+    # 2. Opt-in (`audit_dictation_text=True`): log redacted text in addition to metadata.
+    audio_opt_in = _ControlledAudioIO()
+    audit_opt_in = AuditLogger(tmp_path / "audit_opt_in", redactor=redactor)
+    clipboard_opt_in = DryRunClipboard(redactor=redactor, redact_dictation=True)
+    daemon_opt_in = HushfinDaemon(
+        audio=audio_opt_in,
+        stt=MockStt((f"{private_phrase} {secret}",)),
+        tts=MockTts(),
+        redactor=redactor,
+        audit_logger=audit_opt_in,
+        clipboard=clipboard_opt_in,
+        audit_dictation_text=True,
+        audio_cues=False,
+    )
+    assert daemon_opt_in.handle_toggle("dictate").ok is True
+    assert audio_opt_in.capture_started.wait(timeout=1.0) is True
+    assert daemon_opt_in.handle_toggle("dictate").ok is True
+    assert daemon_opt_in.wait_for_idle(timeout=2.0) is True
+
+    opt_in_raw = audit_opt_in.log_path.read_text(encoding="utf-8")
+    assert secret not in opt_in_raw
+    opt_in_events = [json.loads(line) for line in opt_in_raw.splitlines() if line.strip()]
+    assert len(opt_in_events) == 1
+    assert opt_in_events[0]["event_type"] == "daemon_dictate"
+    payload = opt_in_events[0]["payload"]
+    assert set(payload.keys()) == {
+        "copied",
+        "redacted",
+        "char_count",
+        "notified",
+        "text",
+    }
+    assert private_phrase in payload["text"]
+    assert "[REDACTED:" in payload["text"]
+    assert secret not in payload["text"]

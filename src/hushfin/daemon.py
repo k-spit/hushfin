@@ -167,6 +167,7 @@ class HushfinDaemon:
         keep_audio: bool = False,
         max_capture_seconds: float = 120.0,
         audio_cues: bool = True,
+        audit_dictation_text: bool = False,
         orca_prompt_bridge: bool = False,
         preload: bool = True,
         dry_run: bool = False,
@@ -189,6 +190,7 @@ class HushfinDaemon:
         self._keep_audio = bool(keep_audio)
         self._max_capture_seconds = max(0.05, float(max_capture_seconds))
         self._audio_cues_enabled = bool(audio_cues)
+        self._audit_dictation_text = bool(audit_dictation_text)
         self._orca_prompt_bridge = bool(orca_prompt_bridge)
         self._preload_enabled = bool(preload) and not bool(dry_run)
         self._dry_run = bool(dry_run)
@@ -659,17 +661,15 @@ class HushfinDaemon:
         with self._lock:
             self._turns_completed += 1
         if self._audit is not None:
-            safe_text = self._redactor.redact_text(copy_res.copied_text).text
-            self._audit.log_event(
-                "daemon_dictate",
-                {
-                    "copied": True,
-                    "redacted": copy_res.redacted,
-                    "char_count": copy_res.char_count,
-                    "notified": copy_res.notified,
-                    "text": safe_text,
-                },
-            )
+            payload: dict[str, Any] = {
+                "copied": True,
+                "redacted": copy_res.redacted,
+                "char_count": copy_res.char_count,
+                "notified": copy_res.notified,
+            }
+            if self._audit_dictation_text:
+                payload["text"] = self._redactor.redact_text(copy_res.copied_text).text
+            self._audit.log_event("daemon_dictate", payload)
 
     def _finish_nexus_turn(
         self,
