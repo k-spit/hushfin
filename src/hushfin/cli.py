@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import platform
 import shutil
@@ -15,7 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from hushfin import __version__
-from hushfin.audio.pipewire import PipeWireAudioIO, PipeWireDiscovery
+from hushfin.audio.pipewire import PipeWireAudioIO, PipeWireDiscovery, PipeWireError
 from hushfin.bench import run_m1_benchmarks
 from hushfin.config import HushfinConfig, load_config
 from hushfin.control.socket import ControlSocketError, ControlSocketServer, send_control_command
@@ -25,7 +26,14 @@ from hushfin.security.audit import AuditLogger
 from hushfin.security.redaction import HushfinRedactor, is_mcp_cordon_available
 from hushfin.turn.manager import TurnManager, run_interactive_listen
 from hushfin.voice.stt import MockStt, OnnxAsrStt, is_local_stt_available
-from hushfin.voice.tts import LocalOnnxTts, MockTts, SynthToneTts, is_local_tts_available
+from hushfin.voice.tts import (
+    KartoffelTinyVocaTts,
+    LocalOnnxTts,
+    MockTts,
+    SynthToneTts,
+    is_kartoffel_tts_available,
+    is_local_tts_available,
+)
 
 
 class DryRunAudioIO:
@@ -97,6 +105,8 @@ def run_doctor(config: HushfinConfig) -> dict[str, Any]:
     cordon_available = is_mcp_cordon_available()
     local_stt_available = is_local_stt_available()
     local_tts_available = is_local_tts_available()
+    huggingface_hub_available = importlib.util.find_spec("huggingface_hub") is not None
+    kartoffel_tts_available = is_kartoffel_tts_available()
 
     checks_ok = bool(
         pw_record is not None
@@ -148,6 +158,10 @@ def run_doctor(config: HushfinConfig) -> dict[str, Any]:
         "voice_extras": {
             "local_stt_available": local_stt_available,
             "local_tts_available": local_tts_available,
+            "huggingface_hub_available": huggingface_hub_available,
+            "kartoffel_tts_available": kartoffel_tts_available,
+            "tts_provider": config.tts_provider,
+            "tts_voice": config.tts_voice,
         },
     }
 
@@ -190,7 +204,44 @@ def _print_doctor_human(report: dict[str, Any]) -> None:
     vx = report["voice_extras"]
     print(
         f"  Voice extras: local_stt={vx['local_stt_available']} "
-        f"local_tts={vx['local_tts_available']}"
+        f"local_tts={vx['local_tts_available']} "
+        f"huggingface_hub={vx['huggingface_hub_available']} "
+        f"kartoffel_tts={vx['kartoffel_tts_available']} "
+        f"(tts_provider={vx['tts_provider']}, tts_voice={vx['tts_voice']})"
+    )
+
+
+def _build_tts_provider(
+    config: HushfinConfig,
+    *,
+    tts_provider: str | None = None,
+    tts_model: Path | None = None,
+    tts_voice: str | None = None,
+) -> TtsProvider:
+    effective_provider = tts_provider or config.tts_provider
+    effective_model = tts_model if tts_model is not None else config.tts_model_path
+    effective_voice = tts_voice if tts_voice is not None else config.tts_voice
+
+    if effective_provider == "kartoffel":
+        return KartoffelTinyVocaTts(
+            voice=effective_voice,
+            model_dir=config.kartoffel_model_dir,
+        )
+    if effective_provider == "piper":
+        if effective_model is None:
+            raise ValueError(
+                "TTS provider 'piper' requires --tts-model or `tts_model_path` in config.toml."
+            )
+        return LocalOnnxTts(model_path=effective_model)
+    if effective_provider == "synth":
+        return SynthToneTts()
+    if effective_provider == "auto":
+        if effective_model is not None:
+            return LocalOnnxTts(model_path=effective_model)
+        return SynthToneTts()
+    raise ValueError(
+        f"Unsupported TTS provider {effective_provider!r}. "
+        "Expected one of: auto, synth, piper, kartoffel."
     )
 
 
@@ -225,6 +276,23 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Play a status notification tone/speech to the matched PipeWire headset output only.",
     )
+    p_status.add_argument(
+        "--lang",
+        choices=("en", "de", "auto"),
+        default=None,
+        help="Language override for status phrasing (en, de, or auto).",
+    )
+    p_status.add_argument(
+        "--tts-provider",
+        choices=("auto", "synth", "piper", "kartoffel"),
+        default=None,
+        help="TTS provider override (auto, synth, piper, or kartoffel).",
+    )
+    p_status.add_argument(
+        "--tts-voice",
+        default=None,
+        help="Voice identifier override for neural TTS providers (e.g. m10 for kartoffel).",
+    )
     p_status.add_argument("--json", action="store_true", dest="as_json", help="Output JSON.")
 
     p_listen = subparsers.add_parser("listen", help="Start Push-to-Talk local voice loop.")
@@ -254,6 +322,17 @@ def build_parser() -> argparse.ArgumentParser:
         type=Path,
         default=None,
         help="Optional Piper ONNX voice model path; defaults to SynthToneTts if omitted.",
+    )
+    p_listen.add_argument(
+        "--tts-provider",
+        choices=("auto", "synth", "piper", "kartoffel"),
+        default=None,
+        help="TTS provider override (auto, synth, piper, or kartoffel).",
+    )
+    p_listen.add_argument(
+        "--tts-voice",
+        default=None,
+        help="Voice identifier override for neural TTS providers (e.g. m10 for kartoffel).",
     )
     p_listen.add_argument(
         "--socket",
@@ -295,19 +374,29 @@ def _cmd_doctor(config: HushfinConfig, *, as_json: bool) -> int:
     return 0 if report["ok"] else 1
 
 
-def _cmd_status(config: HushfinConfig, *, speak: bool, as_json: bool) -> int:
+def _cmd_status(
+    config: HushfinConfig,
+    *,
+    speak: bool,
+    as_json: bool,
+    lang: LanguageCode | None = None,
+    tts_provider: str | None = None,
+    tts_voice: str | None = None,
+) -> int:
+    active_lang: LanguageCode = lang if lang is not None else config.language
     redactor = HushfinRedactor(exclude_projects=config.exclude_projects)
     orca = OrcaCliReadAdapter(
         cli_path=config.orca_cli_path,
         bot_name=config.orca_bot_name,
         redactor=redactor,
     )
-    snapshot = orca.fetch_status_snapshot()
+    snapshot = orca.fetch_status_snapshot(language=active_lang)
     audit = AuditLogger(config.audit_dir, redactor=redactor)
     audit.log_event(
         "orca_readonly_status",
         {
             "ok": snapshot.ok,
+            "language": active_lang,
             "open_item_count": snapshot.open_item_count,
             "waiting_item_count": snapshot.waiting_item_count,
             "working_agent_count": snapshot.working_agent_count,
@@ -316,14 +405,22 @@ def _cmd_status(config: HushfinConfig, *, speak: bool, as_json: bool) -> int:
         },
     )
 
+    speak_error: str | None = None
     if speak and snapshot.speech_summary:
-        audio = PipeWireAudioIO(
-            input_pattern=config.input_node_pattern,
-            output_pattern=config.output_node_pattern,
-            keep_audio=config.keep_audio,
-        )
-        tts = SynthToneTts(duration_ms=250.0, amplitude=0.04)
-        audio.play_stream(tts.synthesize_stream(snapshot.speech_summary))
+        try:
+            tts = _build_tts_provider(
+                config,
+                tts_provider=tts_provider,
+                tts_voice=tts_voice,
+            )
+            audio = PipeWireAudioIO(
+                input_pattern=config.input_node_pattern,
+                output_pattern=config.output_node_pattern,
+                keep_audio=config.keep_audio,
+            )
+            audio.play_stream(tts.synthesize_stream(snapshot.speech_summary))
+        except (ValueError, ImportError, FileNotFoundError, PipeWireError) as exc:
+            speak_error = str(exc)
 
     if as_json:
         print(json.dumps(asdict(snapshot), indent=2))
@@ -331,6 +428,9 @@ def _cmd_status(config: HushfinConfig, *, speak: bool, as_json: bool) -> int:
         print(snapshot.speech_summary)
         for err in snapshot.errors:
             print(f"error: {err}", file=sys.stderr)
+    if speak_error is not None:
+        print(f"error: {speak_error}", file=sys.stderr)
+        return 1
     return 0 if snapshot.ok else 1
 
 
@@ -342,6 +442,8 @@ def _cmd_listen(
     once: bool,
     stt_model: str,
     tts_model: Path | None,
+    tts_provider: str | None,
+    tts_voice: str | None,
     socket_override: Path | None,
 ) -> int:
     active_lang: LanguageCode = lang if lang is not None else config.language
@@ -361,16 +463,22 @@ def _cmd_listen(
         stt = MockStt(("What is NEXUS waiting on?",))
         tts = MockTts()
     else:
+        try:
+            tts = _build_tts_provider(
+                config,
+                tts_provider=tts_provider,
+                tts_model=tts_model,
+                tts_voice=tts_voice,
+            )
+        except (ValueError, ImportError, FileNotFoundError) as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 1
         audio = PipeWireAudioIO(
             input_pattern=config.input_node_pattern,
             output_pattern=config.output_node_pattern,
             keep_audio=config.keep_audio,
         )
         stt = OnnxAsrStt(model=stt_model)
-        if tts_model is not None:
-            tts = LocalOnnxTts(model_path=tts_model)
-        else:
-            tts = SynthToneTts()
 
     manager = TurnManager(
         audio=audio,
@@ -384,18 +492,22 @@ def _cmd_listen(
     )
 
     sock_path = socket_override if socket_override is not None else config.control_socket_path
-    with ControlSocketServer(
-        sock_path,
-        on_stop=manager.emergency_stop,
-        on_status=manager.status_dict,
-    ):
-        run_interactive_listen(
-            manager,
-            dry_run=dry_run,
-            once=once,
-            language=active_lang,
-            orca_read=orca,
-        )
+    try:
+        with ControlSocketServer(
+            sock_path,
+            on_stop=manager.emergency_stop,
+            on_status=manager.status_dict,
+        ):
+            run_interactive_listen(
+                manager,
+                dry_run=dry_run,
+                once=once,
+                language=active_lang,
+                orca_read=orca,
+            )
+    except (ValueError, ImportError, FileNotFoundError, PipeWireError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
     return 0
 
 
@@ -443,7 +555,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.subcommand == "doctor":
         return _cmd_doctor(config, as_json=args.as_json)
     if args.subcommand == "status":
-        return _cmd_status(config, speak=args.speak, as_json=args.as_json)
+        return _cmd_status(
+            config,
+            speak=args.speak,
+            as_json=args.as_json,
+            lang=args.lang,
+            tts_provider=args.tts_provider,
+            tts_voice=args.tts_voice,
+        )
     if args.subcommand == "listen":
         return _cmd_listen(
             config,
@@ -452,6 +571,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             once=args.once,
             stt_model=args.stt_model,
             tts_model=args.tts_model,
+            tts_provider=args.tts_provider,
+            tts_voice=args.tts_voice,
             socket_override=args.socket,
         )
     if args.subcommand == "stop":

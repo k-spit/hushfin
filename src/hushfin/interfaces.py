@@ -209,6 +209,6 @@ class Redactor(Protocol):
 class OrcaReadAdapter(Protocol):
     """Strictly read-only Orca CLI status inspection contract."""
 
-    def fetch_status_snapshot(self) -> OrcaStatusSnapshot:
+    def fetch_status_snapshot(self, *, language: LanguageCode = "en") -> OrcaStatusSnapshot:
         """Query read-only Orca endpoints and return a speech-safe status snapshot."""
         ...

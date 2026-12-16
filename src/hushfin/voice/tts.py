@@ -1,12 +1,15 @@
-"""Text-to-Speech providers: `LocalOnnxTts` (piper-tts), `SynthToneTts`, and `MockTts`."""
+"""Text-to-Speech providers: `KartoffelTinyVocaTts`, `LocalOnnxTts`, `SynthToneTts`, `MockTts`."""
 
 from __future__ import annotations
 
+import hashlib
 import importlib
 import importlib.util
 import math
+import os
 import re
 import struct
+import sys
 import threading
 from collections.abc import Iterator
 from pathlib import Path
@@ -16,12 +19,31 @@ from hushfin.interfaces import PcmChunk
 
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
 
+KARTOFFEL_REPO_ID = "SebastianBodza/Kartoffel-TinyVoca-v0.1"
+KARTOFFEL_REVISION = "a7ba7dc2417b00ec6d0aea0f24835e9b35635ef9"
+DEFAULT_KARTOFFEL_VOICE = "m10"
+KARTOFFEL_ALLOW_PATTERNS: tuple[str, ...] = (
+    "config.json",
+    "model.safetensors",
+    "kartoffel_tinyvoca.py",
+    "src/dizione/**",
+    "src/tiny_voca/**",
+)
+
 
 def is_local_tts_available() -> bool:
     """Return True if optional `[local-tts]` (`piper_tts` or `piper`) is importable."""
     return (
         importlib.util.find_spec("piper_tts") is not None
         or importlib.util.find_spec("piper") is not None
+    )
+
+
+def is_kartoffel_tts_available() -> bool:
+    """Return True if optional `[kartoffel-tts]` dependencies are importable."""
+    return all(
+        importlib.util.find_spec(mod) is not None
+        for mod in ("torch", "safetensors", "huggingface_hub", "numpy")
     )
 
 
@@ -135,6 +157,206 @@ class LocalOnnxTts:
                     channels=chunk_channels,
                     sample_width=2,
                     text_segment=sentence,
+                )
+
+
+class KartoffelTinyVocaTts:
+    """CPU-only 24 kHz German TTS provider backed by `SebastianBodza/Kartoffel-TinyVoca-v0.1`."""
+
+    def __init__(
+        self,
+        *,
+        voice: str = DEFAULT_KARTOFFEL_VOICE,
+        repo_id: str = KARTOFFEL_REPO_ID,
+        revision: str | None = KARTOFFEL_REVISION,
+        model_dir: Path | str | None = None,
+        chunk_ms: float = 20.0,
+        seed: int = 1234,
+    ) -> None:
+        self._voice = voice
+        self._repo_id = repo_id
+        self._revision = revision
+        self._model_dir = Path(model_dir).expanduser() if model_dir is not None else None
+        self._chunk_ms = max(5.0, float(chunk_ms))
+        self._seed = int(seed)
+        self._sample_rate = 24000
+        self._lock = threading.Lock()
+        self._model: Any | None = None
+        self._np: Any | None = None
+        self._voices: tuple[str, ...] = ()
+
+    @property
+    def name(self) -> str:
+        return "kartoffel-tinyvoca"
+
+    @property
+    def sample_rate(self) -> int:
+        return self._sample_rate
+
+    @property
+    def voices(self) -> tuple[str, ...]:
+        self._ensure_loaded()
+        return self._voices
+
+    def _import_dependencies(self) -> tuple[Any, Any]:
+        missing: list[str] = []
+        loaded: dict[str, Any] = {}
+        for mod_name in ("torch", "numpy", "safetensors", "huggingface_hub"):
+            try:
+                loaded[mod_name] = importlib.import_module(mod_name)
+            except ImportError:
+                missing.append(mod_name)
+        if missing:
+            raise ImportError(
+                "Kartoffel-TinyVoca German TTS requires the optional `[kartoffel-tts]` "
+                f"dependencies (missing: {', '.join(missing)}). Install CPU-only PyTorch with: "
+                "uv pip install --extra-index-url https://download.pytorch.org/whl/cpu "
+                "'hushfin[kartoffel-tts]'"
+            )
+        return loaded["numpy"], loaded["huggingface_hub"]
+
+    def _ensure_loaded(self) -> tuple[Any, Any]:
+        with self._lock:
+            if self._model is not None and self._np is not None:
+                return self._model, self._np
+
+            np_mod, hf_hub = self._import_dependencies()
+
+            if self._model_dir is None:
+                snapshot_raw = hf_hub.snapshot_download(
+                    repo_id=self._repo_id,
+                    revision=self._revision,
+                    allow_patterns=list(KARTOFFEL_ALLOW_PATTERNS),
+                )
+                snapshot_dir = Path(snapshot_raw)
+            else:
+                snapshot_dir = Path(self._model_dir).expanduser()
+
+            # Preserve symlink path lexically without calling .resolve() so Hugging Face
+            # snapshot symlinks keep `Path(__file__).parent / "src"` intact.
+            root_dir = Path(os.path.abspath(os.fspath(snapshot_dir)))
+            if not root_dir.is_dir():
+                raise FileNotFoundError(f"Kartoffel model directory not found: {root_dir}")
+
+            script_path = Path(os.path.abspath(os.fspath(root_dir / "kartoffel_tinyvoca.py")))
+            if not script_path.is_relative_to(root_dir):
+                raise ValueError(
+                    f"Kartoffel script path escapes snapshot directory: {script_path}"
+                )
+            if not script_path.is_file():
+                raise FileNotFoundError(f"Kartoffel script not found: {script_path}")
+
+            digest = hashlib.sha256(str(script_path).encode("utf-8")).hexdigest()[:16]
+            mod_name = f"_hushfin_kartoffel_tinyvoca_{digest}"
+            module = sys.modules.get(mod_name)
+            if module is None:
+                spec = importlib.util.spec_from_file_location(mod_name, str(script_path))
+                if spec is None or spec.loader is None:
+                    raise ImportError(f"Unable to load Kartoffel module spec from {script_path}")
+                module = importlib.util.module_from_spec(spec)
+                sys.modules[mod_name] = module
+                try:
+                    spec.loader.exec_module(module)
+                except Exception:
+                    sys.modules.pop(mod_name, None)
+                    raise
+
+            model_cls = getattr(module, "KartoffelTinyVoca", None)
+            if model_cls is None:
+                raise ImportError(
+                    f"Loaded Kartoffel module {script_path} does not define `KartoffelTinyVoca`."
+                )
+
+            model = model_cls.from_pretrained(str(root_dir), device="cpu", frontend="own")
+            available_voices = tuple(str(v) for v in getattr(model, "voices", ()))
+            if self._voice not in available_voices:
+                sample = ", ".join(available_voices[:10])
+                raise ValueError(
+                    f"Invalid Kartoffel voice {self._voice!r}. "
+                    f"Available voices ({len(available_voices)} total), e.g.: {sample}"
+                )
+
+            sr = getattr(model, "sample_rate", None)
+            if isinstance(sr, int) and sr > 0:
+                self._sample_rate = sr
+
+            self._voices = available_voices
+            self._model = model
+            self._np = np_mod
+            return self._model, self._np
+
+    def synthesize_stream(
+        self,
+        text: str,
+        *,
+        cancel_event: threading.Event | None = None,
+    ) -> Iterator[PcmChunk]:
+        """Yield 24 kHz s16le mono PCM chunks, aborting promptly when `cancel_event` is set."""
+        sentences = split_sentences(text)
+        if not sentences:
+            return
+
+        model, np = self._ensure_loaded()
+        sample_rate = self._sample_rate
+        chunk_samples = max(1, int(sample_rate * (self._chunk_ms / 1000.0)))
+        chunk_bytes = chunk_samples * 2
+
+        for sentence in sentences:
+            if cancel_event is not None and cancel_event.is_set():
+                return
+            try:
+                wav = model.synthesize(sentence, voice=self._voice, seed=self._seed)
+            except Exception as exc:
+                if type(exc).__name__ == "NothingToPronounce":
+                    continue
+                raise
+
+            wav_arr: Any | None = None
+            clipped: Any | None = None
+            pcm_i16: Any | None = None
+            pcm_bytes = b""
+            try:
+                wav_arr = np.asarray(wav, dtype=np.float32)
+                clipped = np.clip(wav_arr, -1.0, 1.0)
+                clipped *= 32767.0
+                pcm_i16 = clipped.astype("<i2")
+                pcm_bytes = bytes(pcm_i16.tobytes())
+            finally:
+                if hasattr(wav, "fill"):
+                    try:
+                        wav.fill(0.0)
+                    except Exception:
+                        pass
+                if wav_arr is not None and wav_arr is not wav and hasattr(wav_arr, "fill"):
+                    try:
+                        wav_arr.fill(0.0)
+                    except Exception:
+                        pass
+                if clipped is not None and hasattr(clipped, "fill"):
+                    try:
+                        clipped.fill(0.0)
+                    except Exception:
+                        pass
+                if pcm_i16 is not None and hasattr(pcm_i16, "fill"):
+                    try:
+                        pcm_i16.fill(0)
+                    except Exception:
+                        pass
+
+            aligned_len = len(pcm_bytes) & ~1
+            if aligned_len < 2:
+                continue
+
+            for offset in range(0, aligned_len, chunk_bytes):
+                if cancel_event is not None and cancel_event.is_set():
+                    return
+                end = min(offset + chunk_bytes, aligned_len)
+                yield PcmChunk(
+                    data=pcm_bytes[offset:end],
+                    sample_rate=sample_rate,
+                    channels=1,
+                    sample_width=2,
+                    text_segment=sentence if offset == 0 else "",
                 )
 
 

@@ -13,7 +13,7 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from hushfin.interfaces import OrcaStatusSnapshot, Redactor
+from hushfin.interfaces import LanguageCode, OrcaStatusSnapshot, Redactor
 from hushfin.security.redaction import HushfinRedactor
 
 # Hard Phase 1 read-only allowlist. Mutation commands are structurally impossible to execute.
@@ -259,10 +259,72 @@ def format_speech_summary(
     working_agent_count: int,
     home_chat_present: bool,
     redactor: Redactor | None = None,
+    language: LanguageCode = "en",
 ) -> str:
     """Build a concise, redacted, speech-friendly Orca status summary."""
     active_redactor = redactor if redactor is not None else HushfinRedactor()
     safe_bot_name = active_redactor.redact_text(bot_name).text
+
+    if language == "de":
+        parts_de: list[str] = []
+        if not home_chat_present:
+            parts_de.append(f"{safe_bot_name} Home-Chat wurde nicht erkannt.")
+
+        if waiting_item_count > 0:
+            cleaned_titles_de: list[str] = []
+            for raw_title in needs_you_titles[:2]:
+                if not raw_title.strip():
+                    continue
+                redacted_title = active_redactor.redact_text(raw_title).text
+                cleaned = _clean_for_speech(redacted_title)
+                if cleaned:
+                    cleaned_titles_de.append(cleaned)
+            top_titles_de = ", ".join(cleaned_titles_de)
+            if waiting_item_count == 1:
+                if top_titles_de:
+                    parts_de.append(
+                        f"{safe_bot_name} hat 1 Element, das auf deine Rückmeldung wartet: "
+                        f"{top_titles_de}."
+                    )
+                else:
+                    parts_de.append(
+                        f"{safe_bot_name} hat 1 Element, das auf deine Rückmeldung wartet."
+                    )
+            else:
+                if top_titles_de:
+                    parts_de.append(
+                        f"{safe_bot_name} hat {waiting_item_count} Elemente, die auf deine "
+                        f"Rückmeldung warten: {top_titles_de}."
+                    )
+                else:
+                    parts_de.append(
+                        f"{safe_bot_name} hat {waiting_item_count} Elemente, die auf deine "
+                        "Rückmeldung warten."
+                    )
+        elif in_progress_item_count > 0:
+            parts_de.append(
+                f"{safe_bot_name} hat keine Elemente, die auf deine Rückmeldung warten."
+            )
+        else:
+            parts_de.append(f"{safe_bot_name} hat keine offenen Elemente.")
+
+        if in_progress_item_count > 0:
+            if in_progress_item_count == 1:
+                parts_de.append("1 Element ist in Bearbeitung.")
+            else:
+                parts_de.append(f"{in_progress_item_count} Elemente sind in Bearbeitung.")
+
+        if working_agent_count > 0 or active_work_count > 0:
+            worker_label = "aktiver Worker" if working_agent_count == 1 else "aktive Worker"
+            work_label = "verfolgten Aufgabe" if active_work_count == 1 else "verfolgten Aufgaben"
+            parts_de.append(
+                f"{working_agent_count} {worker_label} bei {active_work_count} {work_label}."
+            )
+        else:
+            parts_de.append("Derzeit sind keine Worker aktiv.")
+
+        raw_summary_de = " ".join(parts_de)
+        return active_redactor.redact_text(raw_summary_de).text
 
     parts: list[str] = []
     if not home_chat_present:
@@ -392,7 +454,7 @@ class OrcaCliReadAdapter:
     def list_chats(self) -> dict[str, Any]:
         return self._run_readonly_json(("bot", "chats", "--bot", self._bot_name, "--json"))
 
-    def fetch_status_snapshot(self) -> OrcaStatusSnapshot:
+    def fetch_status_snapshot(self, *, language: LanguageCode = "en") -> OrcaStatusSnapshot:
         """Query read-only Orca endpoints and return a speech-safe, redacted snapshot."""
         t0 = time.perf_counter()
         warnings: list[str] = []
@@ -411,6 +473,11 @@ class OrcaCliReadAdapter:
             self.resolve_binary()
         except OrcaAdapterError as exc:
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            unavailable_summary = (
+                "Die Orca-CLI ist nicht verfügbar."
+                if language == "de"
+                else "Orca CLI is not available."
+            )
             return OrcaStatusSnapshot(
                 ok=False,
                 bot_name=self._bot_name,
@@ -419,7 +486,7 @@ class OrcaCliReadAdapter:
                 waiting_item_count=0,
                 in_progress_item_count=0,
                 query_latency_ms=elapsed_ms,
-                speech_summary="Orca CLI is not available.",
+                speech_summary=unavailable_summary,
                 errors=(self._redact_err_text(str(exc)),),
             )
 
@@ -508,6 +575,7 @@ class OrcaCliReadAdapter:
             working_agent_count=working_agent_count,
             home_chat_present=home_chat_present,
             redactor=self._redactor,
+            language=language,
         )
 
         return OrcaStatusSnapshot(

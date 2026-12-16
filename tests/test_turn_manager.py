@@ -10,6 +10,8 @@ import time
 from collections.abc import Iterator
 from pathlib import Path
 
+import pytest
+
 from hushfin.config import load_config
 from hushfin.interfaces import (
     AudioHealth,
@@ -85,9 +87,16 @@ class _SpyOrcaReadOnly:
     def __init__(self) -> None:
         self.status_calls = 0
         self.cancel_or_write_calls = 0
+        self.last_language: LanguageCode = "en"
 
-    def fetch_status_snapshot(self) -> OrcaStatusSnapshot:
+    def fetch_status_snapshot(self, *, language: LanguageCode = "en") -> OrcaStatusSnapshot:
         self.status_calls += 1
+        self.last_language = language
+        summary = (
+            "NEXUS hat 1 Element, das auf deine Rückmeldung wartet."
+            if language == "de"
+            else "NEXUS has 1 waiting item."
+        )
         return OrcaStatusSnapshot(
             ok=True,
             bot_name="NEXUS",
@@ -95,7 +104,7 @@ class _SpyOrcaReadOnly:
             open_item_count=1,
             waiting_item_count=1,
             in_progress_item_count=0,
-            speech_summary="NEXUS has 1 waiting item.",
+            speech_summary=summary,
         )
 
     def stop_worker(self) -> None:  # pragma: no cover - must never be called
@@ -360,6 +369,10 @@ def test_config_xdg_and_toml_loading(tmp_path: Path) -> None:
     default_cfg = load_config(env=env)
     assert default_cfg.keep_audio is False
     assert default_cfg.input_node_pattern == "Logitech_H570e"
+    assert default_cfg.tts_provider == "auto"
+    assert default_cfg.tts_model_path is None
+    assert default_cfg.tts_voice == "m10"
+    assert default_cfg.kartoffel_model_dir is None
     assert default_cfg.audit_dir == state_home / "hushfin" / "audit"
     assert default_cfg.control_socket_path == run_home / "hushfin" / "control.sock"
 
@@ -370,7 +383,11 @@ def test_config_xdg_and_toml_loading(tmp_path: Path) -> None:
         'language = "de"\n'
         'exclude_projects = ["internal-alpha", "secret-beta"]\n'
         'input_node_pattern = "Headset_In"\n'
-        'output_node_pattern = "Headset_Out"\n',
+        'output_node_pattern = "Headset_Out"\n'
+        'tts_provider = "kartoffel"\n'
+        'tts_voice = "f04"\n'
+        'tts_model_path = "~/models/voice.onnx"\n'
+        'kartoffel_model_dir = "~/models/kartoffel"\n',
         encoding="utf-8",
     )
 
@@ -379,3 +396,48 @@ def test_config_xdg_and_toml_loading(tmp_path: Path) -> None:
     assert loaded.exclude_projects == ("internal-alpha", "secret-beta")
     assert loaded.input_node_pattern == "Headset_In"
     assert loaded.output_node_pattern == "Headset_Out"
+    assert loaded.tts_provider == "kartoffel"
+    assert loaded.tts_voice == "f04"
+    assert loaded.tts_model_path == Path("~/models/voice.onnx").expanduser()
+    assert loaded.kartoffel_model_dir == Path("~/models/kartoffel").expanduser()
+
+    toml_path.write_text('tts_provider = "unknown-engine"\n', encoding="utf-8")
+    with pytest.raises(ValueError, match="tts_provider"):
+        load_config(env=env)
+
+
+def test_turn_manager_german_triggers_responses_and_status_shortcut() -> None:
+    audio = _SpyAudioIO()
+    orca = _SpyOrcaReadOnly()
+    stt = MockStt(("Was wartet gerade auf mich?", "", "Bitte notiere das"))
+    tts = MockTts(chunks_per_utterance=1)
+    manager = TurnManager(audio=audio, stt=stt, tts=tts, orca_read=orca, language="de")
+
+    stop_ev = threading.Event()
+    stop_ev.set()
+
+    res_status = manager.run_ptt_turn(stop_capture_event=stop_ev, language="de")
+    assert orca.status_calls == 1
+    assert orca.last_language == "de"
+    assert res_status.response_text == "NEXUS hat 1 Element, das auf deine Rückmeldung wartet."
+
+    res_empty = manager.run_ptt_turn(stop_capture_event=stop_ev, language="de")
+    assert res_empty.response_text == "Keine Sprache erkannt."
+
+    res_echo = manager.run_ptt_turn(stop_capture_event=stop_ev, language="de")
+    assert res_echo.response_text == "Verstanden: Bitte notiere das"
+
+    # Interactive 's' shortcut passes language="de" to orca_read.
+    out_stream = io.StringIO()
+    run_interactive_listen(
+        manager,
+        dry_run=False,
+        once=True,
+        language="de",
+        orca_read=orca,
+        input_stream=io.StringIO("s\n"),
+        output_stream=out_stream,
+    )
+    assert orca.status_calls == 2
+    assert orca.last_language == "de"
+    assert "NEXUS hat 1 Element, das auf deine Rückmeldung wartet." in out_stream.getvalue()

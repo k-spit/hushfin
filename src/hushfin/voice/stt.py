@@ -76,7 +76,7 @@ class OnnxAsrStt:
         except ImportError as exc:
             raise ImportError(
                 "Local ONNX STT requires the optional `[local-stt]` dependencies "
-                "(`onnx-asr`, `onnxruntime`, `numpy`). Install with: "
+                "(`onnx-asr`, `onnxruntime`, `huggingface-hub`, `numpy`). Install with: "
                 "pip install 'hushfin[local-stt]'"
             ) from exc
 

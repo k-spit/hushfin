@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib
+import importlib.util
 import threading
 import types
 from pathlib import Path
@@ -10,8 +11,22 @@ from typing import Any
 
 import pytest
 
+from hushfin.interfaces import TtsProvider
+from hushfin.voice import KartoffelTinyVocaTts as ExportedKartoffelTts
+from hushfin.voice import is_kartoffel_tts_available as exported_is_kartoffel_available
 from hushfin.voice.stt import MockStt, OnnxAsrStt, resolve_stt_model_name
-from hushfin.voice.tts import LocalOnnxTts, MockTts, SynthToneTts, split_sentences
+from hushfin.voice.tts import (
+    DEFAULT_KARTOFFEL_VOICE,
+    KARTOFFEL_ALLOW_PATTERNS,
+    KARTOFFEL_REPO_ID,
+    KARTOFFEL_REVISION,
+    KartoffelTinyVocaTts,
+    LocalOnnxTts,
+    MockTts,
+    SynthToneTts,
+    is_kartoffel_tts_available,
+    split_sentences,
+)
 
 
 def test_synth_tone_tts_generates_24khz_pcm_and_honors_cancel_event() -> None:
@@ -258,3 +273,247 @@ def test_mock_stt_and_mock_tts() -> None:
     chunks = list(tts.synthesize_stream("hello"))
     assert len(chunks) == 3
     assert tts.utterances == ["hello"]
+
+
+def _write_fake_kartoffel_snapshot(
+    snapshot_dir: Path,
+    *,
+    via_blob_symlink: bool = False,
+) -> Path:
+    snapshot_dir.mkdir(parents=True, exist_ok=True)
+    src_dir = snapshot_dir / "src" / "tiny_voca"
+    src_dir.mkdir(parents=True, exist_ok=True)
+    (src_dir / "__init__.py").write_text("", encoding="utf-8")
+    (src_dir / "marker.py").write_text("VALUE = 'from-snapshot-src'\n", encoding="utf-8")
+
+    script_body = """
+from pathlib import Path
+import sys
+
+_HERE = Path(__file__).parent
+_SRC = _HERE / "src"
+assert _SRC.is_dir(), f"Expected symlink-relative src dir at {_SRC}"
+if str(_SRC) not in sys.path:
+    sys.path.insert(0, str(_SRC))
+
+from tiny_voca.marker import VALUE as _MARKER_VALUE
+
+
+class NothingToPronounce(ValueError):
+    pass
+
+
+class _FakeWav:
+    def __init__(self, values: list[float]) -> None:
+        self.values = values
+
+    def fill(self, value: float) -> None:
+        self.values = [value for _ in self.values]
+
+
+class KartoffelTinyVoca:
+    sample_rate = 24000
+    last_from_pretrained_kwargs = None
+    last_waveforms = []
+
+    def __init__(self) -> None:
+        self.voices = ["m10", "f01", "f02"]
+        self.marker = _MARKER_VALUE
+
+    @classmethod
+    def from_pretrained(cls, repo_or_dir: str, device: str = "cpu", frontend: str | None = None):
+        cls.last_from_pretrained_kwargs = {
+            "repo_or_dir": repo_or_dir,
+            "device": device,
+            "frontend": frontend,
+        }
+        return cls()
+
+    def synthesize(self, text: str, voice: str = "m10", seed: int = 1234):
+        if text.strip() in ("...", "!!!", "?"):
+            raise NothingToPronounce("nothing to pronounce")
+        # 50 ms at 24 kHz = 1200 samples -> 3 chunks of 20 ms (480, 480, 240 samples).
+        wav = _FakeWav([-0.5 + (i / 1200.0) for i in range(1200)])
+        self.__class__.last_waveforms.append(wav)
+        return wav
+"""
+    script_path = snapshot_dir / "kartoffel_tinyvoca.py"
+    if via_blob_symlink:
+        blobs_dir = snapshot_dir.parent / "blobs"
+        blobs_dir.mkdir(parents=True, exist_ok=True)
+        blob_file = blobs_dir / "deadbeef"
+        blob_file.write_text(script_body, encoding="utf-8")
+        script_path.symlink_to(blob_file)
+    else:
+        script_path.write_text(script_body, encoding="utf-8")
+    return snapshot_dir
+
+
+def test_kartoffel_tts_availability_and_missing_dependency_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert ExportedKartoffelTts is KartoffelTinyVocaTts
+    assert exported_is_kartoffel_available is is_kartoffel_tts_available
+
+    real_find_spec = importlib.util.find_spec
+
+    monkeypatch.setattr(importlib.util, "find_spec", lambda _name: object())
+    assert is_kartoffel_tts_available() is True
+
+    def _missing_safetensors(name: str, package: str | None = None) -> Any:
+        if name == "safetensors":
+            return None
+        return real_find_spec(name, package)
+
+    monkeypatch.setattr(importlib.util, "find_spec", _missing_safetensors)
+    assert is_kartoffel_tts_available() is False
+
+    real_import = importlib.import_module
+
+    def _missing_torch(name: str, package: str | None = None) -> Any:
+        if name == "torch":
+            raise ImportError("No module named 'torch'")
+        return real_import(name, package)
+
+    monkeypatch.setattr(importlib, "import_module", _missing_torch)
+    tts = KartoffelTinyVocaTts()
+    assert isinstance(tts, TtsProvider)
+    assert tts.name == "kartoffel-tinyvoca"
+    assert tts.sample_rate == 24000
+    with pytest.raises(
+        ImportError,
+        match=(
+            r"uv pip install --extra-index-url "
+            r"https://download\.pytorch\.org/whl/cpu 'hushfin\[kartoffel-tts\]'"
+        ),
+    ):
+        list(tts.synthesize_stream("Hallo Welt."))
+
+
+def test_kartoffel_tts_streaming_cancel_nothing_to_pronounce_and_symlink_layout(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    snapshot_dir = _write_fake_kartoffel_snapshot(
+        tmp_path / "hub" / "snapshots" / KARTOFFEL_REVISION,
+        via_blob_symlink=True,
+    )
+
+    download_calls: list[dict[str, Any]] = []
+    allocated_arrays: list[Any] = []
+
+    class _FakeNpArray:
+        def __init__(self, values: list[float]) -> None:
+            self.values = values
+            allocated_arrays.append(self)
+
+        def __imul__(self, factor: float) -> _FakeNpArray:
+            self.values = [v * factor for v in self.values]
+            return self
+
+        def astype(self, _dtype: Any) -> _FakeNpArray:
+            return _FakeNpArray([float(int(v)) for v in self.values])
+
+        def tobytes(self) -> bytes:
+            out = bytearray()
+            for v in self.values:
+                clamped = max(-32768, min(32767, int(v)))
+                out.extend(clamped.to_bytes(2, "little", signed=True))
+            return bytes(out)
+
+        def fill(self, value: float) -> None:
+            self.values = [value for _ in self.values]
+
+    class _FakeNumpy:
+        float32 = "float32"
+
+        @staticmethod
+        def asarray(obj: Any, dtype: Any = None) -> _FakeNpArray:
+            del dtype
+            vals = list(obj.values) if hasattr(obj, "values") else list(obj)
+            return _FakeNpArray([float(v) for v in vals])
+
+        @staticmethod
+        def clip(arr: _FakeNpArray, lo: float, hi: float) -> _FakeNpArray:
+            return _FakeNpArray([max(lo, min(hi, v)) for v in arr.values])
+
+    def _fake_snapshot_download(
+        *,
+        repo_id: str,
+        revision: str | None = None,
+        allow_patterns: list[str] | None = None,
+    ) -> str:
+        download_calls.append(
+            {
+                "repo_id": repo_id,
+                "revision": revision,
+                "allow_patterns": allow_patterns,
+            }
+        )
+        return str(snapshot_dir)
+
+    fake_hf_hub = types.SimpleNamespace(snapshot_download=_fake_snapshot_download)
+    fake_torch = types.SimpleNamespace()
+    fake_safetensors = types.SimpleNamespace()
+    real_import = importlib.import_module
+
+    def _mock_import(name: str, package: str | None = None) -> Any:
+        if name == "huggingface_hub":
+            return fake_hf_hub
+        if name == "torch":
+            return fake_torch
+        if name == "safetensors":
+            return fake_safetensors
+        if name == "numpy":
+            return _FakeNumpy
+        return real_import(name, package)
+
+    monkeypatch.setattr(importlib, "import_module", _mock_import)
+
+    tts = KartoffelTinyVocaTts()
+    assert tts.voices == ("m10", "f01", "f02")
+    assert len(download_calls) == 1
+    assert download_calls[0]["repo_id"] == KARTOFFEL_REPO_ID
+    assert download_calls[0]["revision"] == KARTOFFEL_REVISION
+    assert download_calls[0]["allow_patterns"] == list(KARTOFFEL_ALLOW_PATTERNS)
+
+    # Verify NothingToPronounce is skipped cleanly while valid sentences stream 20 ms chunks.
+    chunks = list(tts.synthesize_stream("Hallo Welt. ... Alles klar!"))
+    # Two spoken sentences, each 1200 samples (2400 bytes) -> 3 chunks (960, 960, 480) each = 6.
+    assert len(chunks) == 6
+    assert all(c.sample_rate == 24000 and c.channels == 1 and c.sample_width == 2 for c in chunks)
+    assert [len(c.data) for c in chunks] == [960, 960, 480, 960, 960, 480]
+    assert chunks[0].text_segment == "Hallo Welt."
+    assert chunks[1].text_segment == ""
+    assert chunks[3].text_segment == "Alles klar!"
+    assert chunks[4].text_segment == ""
+
+    # Confirm returned model waveforms and temporary numpy arrays were zeroed in finally.
+    model = tts._model
+    assert model is not None
+    assert model.__class__.last_from_pretrained_kwargs == {
+        "repo_or_dir": str(snapshot_dir),
+        "device": "cpu",
+        "frontend": "own",
+    }
+    assert len(model.__class__.last_waveforms) == 2
+    for wav in model.__class__.last_waveforms:
+        assert all(v == 0.0 for v in wav.values)
+    assert allocated_arrays
+    for arr in allocated_arrays:
+        assert all(v == 0.0 for v in arr.values)
+
+    # Cooperative cancel_event stops mid-sentence cleanly.
+    cancel_ev = threading.Event()
+    received = []
+    for chunk in tts.synthesize_stream("Erster Satz. Zweiter Satz.", cancel_event=cancel_ev):
+        received.append(chunk)
+        if len(received) == 2:
+            cancel_ev.set()
+    assert len(received) == 2
+
+    # Invalid voice fails with clear ValueError listing available voices.
+    bad_tts = KartoffelTinyVocaTts(voice="invalid_voice_99", model_dir=snapshot_dir)
+    with pytest.raises(ValueError, match=r"Invalid Kartoffel voice 'invalid_voice_99'.*m10"):
+        list(bad_tts.synthesize_stream("Hallo."))
+    assert DEFAULT_KARTOFFEL_VOICE == "m10"

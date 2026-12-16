@@ -296,3 +296,65 @@ def test_format_speech_summary_redacts_before_truncation() -> None:
     assert "ghp_" not in summary
     assert "Z9y8X7" not in summary
     assert "acme-corp" not in summary
+
+
+def test_format_speech_summary_german_phrasing_and_redaction_parity() -> None:
+    secret = "ghp_" + "Z9y8X7w6V5u4T3s2R1q0P9o8N7m6L5k4J3i2"
+    long_title = ("B" * 110) + " " + secret + " ende"
+    redactor = HushfinRedactor(exclude_projects=("acme-corp",), force_fallback=True)
+
+    # English default stays byte-identical.
+    en_idle = format_speech_summary(
+        bot_name="NEXUS",
+        waiting_item_count=0,
+        in_progress_item_count=0,
+        needs_you_titles=[],
+        active_work_count=0,
+        working_agent_count=0,
+        home_chat_present=True,
+        redactor=redactor,
+        language="en",
+    )
+    assert en_idle == (
+        "NEXUS has no items waiting on you. No agents are actively working right now."
+    )
+
+    de_idle = format_speech_summary(
+        bot_name="NEXUS",
+        waiting_item_count=0,
+        in_progress_item_count=0,
+        needs_you_titles=[],
+        active_work_count=0,
+        working_agent_count=0,
+        home_chat_present=True,
+        redactor=redactor,
+        language="de",
+    )
+    assert "NEXUS hat keine offenen Elemente." in de_idle
+    assert "Derzeit sind keine Worker aktiv." in de_idle
+
+    de_active = format_speech_summary(
+        bot_name="acme-corp-bot",
+        waiting_item_count=2,
+        in_progress_item_count=1,
+        needs_you_titles=[long_title, "Zweite Aufgabe"],
+        active_work_count=2,
+        working_agent_count=1,
+        home_chat_present=False,
+        redactor=redactor,
+        language="de",
+    )
+    assert "Home-Chat wurde nicht erkannt" in de_active
+    assert "2 Elemente, die auf deine Rückmeldung warten" in de_active
+    assert "1 Element ist in Bearbeitung." in de_active
+    assert "1 aktiver Worker bei 2 verfolgten Aufgaben." in de_active
+    assert "ghp_" not in de_active
+    assert "Z9y8X7" not in de_active
+    assert "acme-corp" not in de_active
+
+
+def test_orca_adapter_german_unavailable_summary() -> None:
+    adapter = OrcaCliReadAdapter(cli_path="/nonexistent/path/to/orca-ide")
+    snap = adapter.fetch_status_snapshot(language="de")
+    assert snap.ok is False
+    assert snap.speech_summary == "Die Orca-CLI ist nicht verfügbar."

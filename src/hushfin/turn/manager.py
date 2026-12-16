@@ -308,7 +308,7 @@ class TurnManager:
         if response_builder is not None:
             response_text = response_builder(redacted_text)
         else:
-            response_text = self._default_response_for(redacted_text)
+            response_text = self._default_response_for(redacted_text, language=active_lang)
 
         redacted_response = self._redactor.redact_text(response_text).text
 
@@ -359,17 +359,37 @@ class TurnManager:
             flush_latency_ms=flush_ms,
         )
 
-    def _default_response_for(self, transcript_text: str) -> str:
+    def _default_response_for(
+        self,
+        transcript_text: str,
+        language: LanguageCode | None = None,
+    ) -> str:
+        active_lang: LanguageCode = language if language is not None else self._language
         lowered = transcript_text.lower()
         if self._orca_read is not None and any(
-            kw in lowered for kw in ("status", "waiting", "nexus", "agent", "working")
+            kw in lowered
+            for kw in (
+                "status",
+                "waiting",
+                "nexus",
+                "agent",
+                "working",
+                "wartet",
+                "warten",
+                "aufgaben",
+                "arbeitet",
+                "offen",
+            )
         ):
-            snap = self._orca_read.fetch_status_snapshot()
+            snap = self._orca_read.fetch_status_snapshot(language=active_lang)
             if snap.speech_summary:
                 return snap.speech_summary
-        if not transcript_text.strip():
-            return "No speech detected."
-        return f"Heard: {transcript_text.strip()}"
+        cleaned = transcript_text.strip()
+        if not cleaned:
+            return "Keine Sprache erkannt." if active_lang == "de" else "No speech detected."
+        if active_lang == "de":
+            return f"Verstanden: {cleaned}"
+        return f"Heard: {cleaned}"
 
 
 def _stream_fileno(stream: TextIO) -> int | None:
@@ -431,10 +451,19 @@ def run_interactive_listen(
             break
         if cmd == "s":
             if orca_read is not None:
-                snap = orca_read.fetch_status_snapshot()
-                summary = snap.speech_summary or "Orca status unavailable."
+                snap = orca_read.fetch_status_snapshot(language=language)
+                fallback = (
+                    "Orca-Status nicht verfügbar."
+                    if language == "de"
+                    else "Orca status unavailable."
+                )
+                summary = snap.speech_summary or fallback
             else:
-                summary = "Orca read adapter is not configured."
+                summary = (
+                    "Orca-Leseadapter ist nicht konfiguriert."
+                    if language == "de"
+                    else "Orca read adapter is not configured."
+                )
             out_stream.write(f"[status] {summary}\n")
             out_stream.flush()
             manager.speak(summary)

@@ -8,7 +8,7 @@ import tomllib
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 from hushfin.interfaces import LanguageCode
 
@@ -16,6 +16,8 @@ DEFAULT_INPUT_NODE_PATTERN = "Logitech_H570e"
 DEFAULT_OUTPUT_NODE_PATTERN = "Logitech_H570e"
 DEFAULT_BOT_NAME = "NEXUS"
 VALID_LANGUAGES: frozenset[str] = frozenset({"en", "de", "auto"})
+VALID_TTS_PROVIDERS: frozenset[str] = frozenset({"auto", "synth", "piper", "kartoffel"})
+TtsProviderName = Literal["auto", "synth", "piper", "kartoffel"]
 
 
 def resolve_xdg_config_home(env: Mapping[str, str] | None = None) -> Path:
@@ -79,6 +81,10 @@ class HushfinConfig:
     language: LanguageCode = "en"
     orca_cli_path: str | None = None
     orca_bot_name: str = DEFAULT_BOT_NAME
+    tts_provider: TtsProviderName = "auto"
+    tts_model_path: Path | None = None
+    tts_voice: str = "m10"
+    kartoffel_model_dir: Path | None = None
     audit_dir: Path = field(default_factory=default_audit_dir)
     control_socket_path: Path = field(default_factory=default_control_socket_path)
 
@@ -160,6 +166,31 @@ def load_config(
         else DEFAULT_BOT_NAME
     )
 
+    raw_tts_provider = section.get("tts_provider", "auto")
+    if not isinstance(raw_tts_provider, str) or raw_tts_provider not in VALID_TTS_PROVIDERS:
+        raise ValueError(
+            f"Config field 'tts_provider' must be one of {sorted(VALID_TTS_PROVIDERS)}."
+        )
+    tts_provider = cast(TtsProviderName, raw_tts_provider)
+
+    tts_model_path: Path | None = None
+    if "tts_model_path" in section and section["tts_model_path"] is not None:
+        tts_model_path = Path(
+            _as_non_empty_str(section["tts_model_path"], "tts_model_path")
+        ).expanduser()
+
+    tts_voice = (
+        _as_non_empty_str(section["tts_voice"], "tts_voice")
+        if "tts_voice" in section
+        else "m10"
+    )
+
+    kartoffel_model_dir: Path | None = None
+    if "kartoffel_model_dir" in section and section["kartoffel_model_dir"] is not None:
+        kartoffel_model_dir = Path(
+            _as_non_empty_str(section["kartoffel_model_dir"], "kartoffel_model_dir")
+        ).expanduser()
+
     if "audit_dir" in section and section["audit_dir"] is not None:
         audit_dir = Path(_as_non_empty_str(section["audit_dir"], "audit_dir")).expanduser()
     if "control_socket_path" in section and section["control_socket_path"] is not None:
@@ -175,6 +206,10 @@ def load_config(
         language=language,
         orca_cli_path=orca_cli_path,
         orca_bot_name=orca_bot_name,
+        tts_provider=tts_provider,
+        tts_model_path=tts_model_path,
+        tts_voice=tts_voice,
+        kartoffel_model_dir=kartoffel_model_dir,
         audit_dir=audit_dir,
         control_socket_path=control_socket_path,
     )

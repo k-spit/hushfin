@@ -1,6 +1,6 @@
 # Hushfin — Voice & Wayland Companion for Orca NEXUS
 
-> **Status:** **Milestone 1 (`v0.1.0a1`) implemented** — stdlib-only core package, fail-closed PipeWire H570e targeting, `< 30 ms` local barge-in / emergency stop, strictly read-only `orca-ide` adapter, `mcp-cordon` redaction, and verified local benchmark harness (MIT open-source). Interactive spoken H570e microphone capture remains pending owner manual unmute and live speech check (H570e input is intentionally left untouched by safety policy).
+> **Status:** **Milestone 1 (`v0.1.0a2`) implemented** — stdlib-only core package, fail-closed PipeWire H570e targeting, `< 30 ms` local barge-in / emergency stop, strictly read-only `orca-ide` adapter, `mcp-cordon` redaction, native German status/reply phrasing, optional CPU-only `Kartoffel-TinyVoca-v0.1` German TTS, and verified local benchmark harness (MIT open-source). Interactive spoken H570e microphone capture remains pending owner manual unmute and live speech check (H570e input is intentionally left untouched by safety policy).
 
 **Hushfin** is a native, voice-controlled interface and GNOME Wayland perception/desktop-control companion that extends our existing **Orca** (`v1.4.308`) and **NEXUS** orchestration stack on Ubuntu `24.04.5 LTS`.
 
@@ -51,7 +51,7 @@ flowchart LR
 
 ---
 
-## Installation & Quickstart (`v0.1.0a1`)
+## Installation & Quickstart (`v0.1.0a2`)
 
 Hushfin targets **Python 3.12+** with a zero-dependency standard-library core and opt-in extras:
 
@@ -60,11 +60,16 @@ Hushfin targets **Python 3.12+** with a zero-dependency standard-library core an
 pip install hushfin
 
 # Optional local CPU ONNX speech extras (verified on Python 3.12 Linux x86_64)
-pip install 'hushfin[local-stt]'   # onnx-asr, onnxruntime, numpy
+pip install 'hushfin[local-stt]'   # onnx-asr, onnxruntime, huggingface-hub, numpy
 pip install 'hushfin[local-tts]'   # piper-tts, onnxruntime, numpy
 pip install 'hushfin[voice]'       # local-stt + local-tts
 pip install 'hushfin[cordon]'      # mcp-cordon secret redaction engine
+
+# Optional local CPU-only German neural TTS (Kartoffel-TinyVoca-v0.1, 74 German voices, 24 kHz)
+uv pip install --extra-index-url https://download.pytorch.org/whl/cpu 'hushfin[kartoffel-tts]'
 ```
+
+> **German TTS Model Attribution:** The `[kartoffel-tts]` extra downloads [`SebastianBodza/Kartoffel-TinyVoca-v0.1`](https://huggingface.co/SebastianBodza/Kartoffel-TinyVoca-v0.1) by **Sebastian Bodza** (licensed under **CC-BY-4.0**), offering **74 German voices** at 24 kHz strictly on CPU using its bundled pure-Python German G2P frontend (`dizione`, no `espeak-ng` required). The `[local-stt]` extra now also includes `huggingface-hub>=0.25.0` directly for seamless `onnx-asr` model downloads.
 
 ### Milestone 1 CLI Commands
 
@@ -77,10 +82,12 @@ hushfin doctor --json
 hushfin status
 hushfin status --json
 hushfin status --speak
+hushfin status --speak --lang de --tts-provider kartoffel --tts-voice m10
 
 # Push-to-Talk local voice loop (use --dry-run --once for unattended verification)
 hushfin listen --dry-run --once --lang en
 hushfin listen --lang en
+hushfin listen --lang de --stt-model canary:180m-flash --tts-provider kartoffel --tts-voice m10
 
 # Local emergency stop & control socket inspection (< 30 ms p50 playback flush)
 hushfin stop
