@@ -164,6 +164,65 @@ def test_exclude_projects_longest_first_numeric_suffix_and_percent_encoded() -> 
     assert "%61cme" not in res_full_pct.text
 
 
+def test_percent_token_scrubbing_linear_time_and_leading_percent_both_backends() -> None:
+    # R-1: 100 KB pathological `%` inputs must execute in < 50 ms on BOTH mcp-cordon and
+    # builtin-fallback, and leading-`%` tokens (`%63orp`, `%61cme-corp`) must be fully redacted.
+    backends: list[HushfinRedactor] = [
+        HushfinRedactor(
+            exclude_projects=("corp", "corp-secret", "acme-corp"),
+            force_fallback=True,
+        )
+    ]
+    if is_mcp_cordon_available():
+        cordon_redactor = HushfinRedactor(
+            exclude_projects=("corp", "corp-secret", "acme-corp"),
+            force_fallback=False,
+        )
+        assert cordon_redactor.backend == "mcp-cordon"
+        backends.append(cordon_redactor)
+    elif _require_cordon():
+        pytest.fail("HUSHFIN_REQUIRE_CORDON=1 is set, but `mcp-cordon` is not installed.")
+
+    payload_tail = "a" * 100_000 + "%ZZ"
+    payload_repeated = "a%z" * 33_000
+
+    for redactor in backends:
+        for label, payload in (("tail_100kb", payload_tail), ("repeated_99kb", payload_repeated)):
+            t0 = time.perf_counter()
+            res = redactor.redact_text(payload)
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            assert elapsed_ms < 50.0, (
+                f"{redactor.backend} {label} took {elapsed_ms:.2f} ms (expected < 50 ms)"
+            )
+            assert res.redacted is False
+
+        res_lead_short = redactor.redact_text("Check %63orp now")
+        assert res_lead_short.redacted is True
+        assert res_lead_short.text == "Check [REDACTED:excluded_project] now"
+
+        res_lead_long = redactor.redact_text("Check %61cme-corp now")
+        assert res_lead_long.redacted is True
+        assert res_lead_long.text == "Check [REDACTED:excluded_project] now"
+        assert "%61cme" not in res_lead_long.text
+
+
+def test_fallback_redacts_unencrypted_pkcs8_private_key() -> None:
+    # R-3: Standard unencrypted PKCS#8 `BEGIN PRIVATE KEY` must be redacted in builtin-fallback.
+    redactor = HushfinRedactor(force_fallback=True)
+    header = "-----" + "BEGIN PRIVATE KEY" + "-----"
+    footer = "-----" + "END PRIVATE KEY" + "-----"
+    body = "MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQCtest"
+    pkcs8_block = f"{header}\n{body}\n{footer}"
+
+    res = redactor.redact_text(f"Exported key:\n{pkcs8_block}\ndone")
+    assert res.backend == "builtin-fallback"
+    assert res.redacted is True
+    assert "private_key_block" in res.rule_ids
+    assert body not in res.text
+    assert header not in res.text
+    assert "[REDACTED:private_key_block]" in res.text
+
+
 def test_audit_logger_permissions_redaction_and_binary_omission(tmp_path: Path) -> None:
     audit_dir = tmp_path / "state" / "audit"
     redactor = HushfinRedactor(exclude_projects=("secret-proj",))

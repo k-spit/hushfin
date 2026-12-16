@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import json
 import os
 import threading
 import time
@@ -10,7 +11,14 @@ from collections.abc import Iterator
 from pathlib import Path
 
 from hushfin.config import load_config
-from hushfin.interfaces import AudioHealth, OrcaStatusSnapshot, PcmChunk, TurnState
+from hushfin.interfaces import (
+    AudioHealth,
+    LanguageCode,
+    OrcaStatusSnapshot,
+    PcmChunk,
+    Transcript,
+    TurnState,
+)
 from hushfin.security.audit import AuditLogger
 from hushfin.security.redaction import HushfinRedactor
 from hushfin.turn.manager import TurnManager, TurnResult, run_interactive_listen
@@ -188,6 +196,78 @@ def test_emergency_stop_during_thinking_prevents_speaking() -> None:
     assert res.interrupted is True
     assert tts.utterances == []
     assert manager.state is TurnState.IDLE
+
+
+def test_emergency_stop_during_stt_thinking_emits_ptt_turn_audit_event(tmp_path: Path) -> None:
+    # R-4: An abort arriving during STT (THINKING before response_builder) must emit a
+    # `ptt_turn` audit record consistently with capture-abort and post-response-abort paths.
+    audio = _SpyAudioIO()
+    tts = MockTts(chunks_per_utterance=2)
+    audit = AuditLogger(tmp_path / "audit", redactor=HushfinRedactor(force_fallback=True))
+    manager_ref: list[TurnManager] = []
+
+    class _AbortingStt:
+        @property
+        def name(self) -> str:
+            return "aborting-stt"
+
+        def transcribe(
+            self,
+            pcm_s16le: bytes | bytearray | memoryview,
+            *,
+            sample_rate: int = 16000,
+            language: LanguageCode = "en",
+        ) -> Transcript:
+            del pcm_s16le, sample_rate
+            manager_ref[0].emergency_stop()
+            return Transcript(
+                text="Transcript interrupted in thinking",
+                language=language,
+                latency_ms=1.5,
+                provider=self.name,
+                model="test-model",
+            )
+
+    manager = TurnManager(audio=audio, stt=_AbortingStt(), tts=tts, audit_logger=audit)
+    manager_ref.append(manager)
+
+    builder_called = False
+
+    def _never_builder(_text: str) -> str:
+        nonlocal builder_called
+        builder_called = True
+        return "unreachable"
+
+    stop_ev = threading.Event()
+    stop_ev.set()
+    res = manager.run_ptt_turn(
+        stop_capture_event=stop_ev,
+        response_builder=_never_builder,
+        speak_response=True,
+    )
+    assert res.spoken is False
+    assert res.interrupted is True
+    assert res.response_text == ""
+    assert builder_called is False
+    assert tts.utterances == []
+    assert manager.state is TurnState.IDLE
+
+    lines = [
+        json.loads(line)
+        for line in audit.log_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    event_types = [entry["event_type"] for entry in lines]
+    assert "emergency_stop" in event_types
+    ptt_events = [entry for entry in lines if entry["event_type"] == "ptt_turn"]
+    assert len(ptt_events) == 1
+    payload = ptt_events[0]["payload"]
+    assert payload["spoken"] is False
+    assert payload["interrupted"] is True
+    assert payload["response"] == ""
+    assert payload["transcript"] == "Transcript interrupted in thinking"
+    assert payload["stt_provider"] == "aborting-stt"
+    assert payload["stt_model"] == "test-model"
 
 
 def test_interactive_listen_waiter_exits_cleanly_without_stealing_next_line() -> None:

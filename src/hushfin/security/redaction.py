@@ -12,11 +12,12 @@ from typing import Any, Literal
 from hushfin.interfaces import RedactionResult
 
 # Linear-time O(N) PEM private key marker regex (zero spanning [\s\S]*? backtracking).
-_PEM_MARKER_RE = re.compile(r"-----(BEGIN|END) [A-Z0-9 ]{1,40}PRIVATE KEY-----")
+_PEM_MARKER_RE = re.compile(r"-----(BEGIN|END) [A-Z0-9 ]{0,40}PRIVATE KEY-----")
 _PEM_MAX_BODY_CHARS = 4096
 
-# Percent-encoded token finder for URL-encoded excluded-project variations.
-_PERCENT_TOKEN_RE = re.compile(r"[^\s'\"<>]+%[0-9A-Fa-f]{2}[^\s'\"<>]*")
+# Linear-time O(N) non-whitespace token finder for URL-encoded excluded-project variations.
+_NON_WS_TOKEN_RE = re.compile(r"[^\s'\"<>]+")
+_HEX_ESCAPE_RE = re.compile(r"%[0-9A-Fa-f]{2}")
 
 # Linear-time, ReDoS-safe fallback patterns used when optional `mcp-cordon` is not installed.
 _FALLBACK_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -154,15 +155,19 @@ class HushfinRedactor:
     def _scrub_excluded_projects(self, text: str) -> tuple[str, int]:
         if not text or not self._exclude_patterns:
             return text, 0
-        out, count = self._apply_exclude_patterns(text)
+        out = text
+        count = 0
 
-        # Also catch percent-encoded URI tokens (e.g. `%61cme%2Dcorp`) via urllib.parse.unquote.
-        if "%" in out:
+        # Decode percent-encoded URI tokens (e.g. `%63orp`, `%61cme%2Dcorp`) BEFORE literal
+        # matching so partial literal suffixes cannot break longest-first matching (`acme-corp`).
+        if "%" in out and _HEX_ESCAPE_RE.search(out) is not None:
             extra_hits = 0
 
             def _replace_encoded_token(match: re.Match[str]) -> str:
                 nonlocal extra_hits
                 raw_tok = match.group(0)
+                if "%" not in raw_tok:
+                    return raw_tok
                 decoded = urllib.parse.unquote(raw_tok)
                 if decoded == raw_tok:
                     return raw_tok
@@ -172,9 +177,11 @@ class HushfinRedactor:
                     return scrubbed_tok
                 return raw_tok
 
-            out = _PERCENT_TOKEN_RE.sub(_replace_encoded_token, out)
+            out = _NON_WS_TOKEN_RE.sub(_replace_encoded_token, out)
             count += extra_hits
 
+        out, literal_hits = self._apply_exclude_patterns(out)
+        count += literal_hits
         return out, count
 
     def _redact_text_fallback(self, text: str) -> RedactionResult:

@@ -115,7 +115,8 @@ class OnnxAsrStt:
 
         with memoryview(pcm_s16le) as full_view:
             samples_i16 = np.frombuffer(full_view[:aligned_len], dtype=np.int16)
-            waveform = samples_i16.astype(np.float32) / 32768.0
+            waveform = samples_i16.astype(np.float32)
+            waveform /= 32768.0
             del samples_i16
 
         try:

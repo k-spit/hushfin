@@ -3,14 +3,18 @@
 from __future__ import annotations
 
 import json
+import select
+import shutil
 import subprocess
 import sys
 import threading
 import time
+from pathlib import Path
 from typing import Any
 
 import pytest
 
+from hushfin.audio import pipewire as pw_mod
 from hushfin.audio.pipewire import (
     AmbiguousTargetNodeError,
     PipeWireAudioIO,
@@ -20,6 +24,9 @@ from hushfin.audio.pipewire import (
     zero_bytearray,
 )
 from hushfin.interfaces import PcmChunk
+from hushfin.turn.manager import TurnManager
+from hushfin.voice.stt import MockStt
+from hushfin.voice.tts import MockTts
 
 _SAMPLE_SOURCES = [
     {
@@ -391,6 +398,146 @@ def test_flush_terminates_active_capture_process() -> None:
     assert len(spawned) == 1
     assert spawned[0].poll() is not None
     assert flush_ms < 100.0
+
+
+def _open_fd_count() -> int:
+    fd_dir = Path("/proc/self/fd")
+    if fd_dir.is_dir():
+        return len(list(fd_dir.iterdir()))
+    return -1
+
+
+def test_capture_and_flush_concurrent_stress_and_deterministic_window_no_ebadf(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # R-2: Concurrent capture_16k() + flush() / TurnManager.emergency_stop() must never raise
+    # EBADF / OSError or leak pipe FDs, under both >= 50-iteration stress and deterministic
+    # interleaving in the select.select -> os.readv window.
+    envs: list[dict[str, str]] = []
+    discovery = PipeWireDiscovery(
+        input_pattern="Logitech_H570e",
+        output_pattern="Logitech_H570e",
+        pactl_binary="/usr/bin/pactl",
+        runner=_make_pactl_runner(_SAMPLE_SOURCES, _SAMPLE_SINKS, envs),
+    )
+    sleep_bin = shutil.which("sleep")
+    child_cmd = (
+        [sleep_bin, "10"] if sleep_bin else [sys.executable, "-c", "import time; time.sleep(10)"]
+    )
+
+    fd_before = _open_fd_count()
+
+    # Part 1: 60-iteration concurrent stress loop with real child processes and flush().
+    stress_errors: list[BaseException] = []
+    for _ in range(60):
+        started = threading.Event()
+
+        def _spawn_sleep(
+            cmd: list[str],
+            *,
+            _started: threading.Event = started,
+            **kwargs: Any,
+        ) -> subprocess.Popen[bytes]:
+            del cmd
+            proc = subprocess.Popen(
+                child_cmd,
+                stdout=kwargs.get("stdout"),
+                stderr=kwargs.get("stderr"),
+            )
+            _started.set()
+            return proc
+
+        audio = PipeWireAudioIO(
+            discovery=discovery,
+            pw_record_binary="/usr/bin/pw-record",
+            popen_factory=_spawn_sleep,
+            flush_grace_ms=10.0,
+        )
+        stop_ev = threading.Event()
+
+        def _run_capture(
+            _audio: PipeWireAudioIO = audio,
+            _stop: threading.Event = stop_ev,
+        ) -> None:
+            try:
+                _audio.capture_16k(_stop, max_seconds=5.0)
+            except BaseException as exc:  # pragma: no cover - asserted empty below
+                stress_errors.append(exc)
+
+        t = threading.Thread(target=_run_capture, daemon=True)
+        t.start()
+        assert started.wait(timeout=1.0) is True
+        audio.flush()
+        t.join(timeout=2.0)
+        assert not t.is_alive()
+
+    assert stress_errors == []
+
+    # Part 2: Deterministic interleaving inside the select.select -> os.readv window via
+    # TurnManager.emergency_stop() (100% reproducer for the old EBADF race).
+    stream_cmd = [
+        sys.executable,
+        "-c",
+        "import sys, time\n"
+        "sys.stdout.buffer.write(b'\\x01\\x02' * 32)\n"
+        "sys.stdout.buffer.flush()\n"
+        "time.sleep(10)\n",
+    ]
+    det_spawned: list[subprocess.Popen[bytes]] = []
+
+    def _spawn_stream(cmd: list[str], **kwargs: Any) -> subprocess.Popen[bytes]:
+        del cmd
+        proc = subprocess.Popen(
+            stream_cmd,
+            stdout=kwargs.get("stdout"),
+            stderr=kwargs.get("stderr"),
+        )
+        det_spawned.append(proc)
+        return proc
+
+    audio_det = PipeWireAudioIO(
+        discovery=discovery,
+        pw_record_binary="/usr/bin/pw-record",
+        popen_factory=_spawn_stream,
+        flush_grace_ms=15.0,
+    )
+    tts = MockTts(chunks_per_utterance=2)
+    manager = TurnManager(audio=audio_det, stt=MockStt(("never",)), tts=tts)
+
+    real_select = select.select
+    triggered = False
+
+    def _interleaving_select(
+        rlist: Any,
+        wlist: Any,
+        xlist: Any,
+        timeout: float | None = None,
+    ) -> tuple[list[Any], list[Any], list[Any]]:
+        nonlocal triggered
+        res = real_select(rlist, wlist, xlist, timeout)
+        if res[0] and not triggered:
+            triggered = True
+            # Fire emergency_stop() right after select.select() returns readable and BEFORE
+            # os.readv(fd, ...) executes on the capture thread.
+            stopper = threading.Thread(target=manager.emergency_stop, daemon=True)
+            stopper.start()
+            stopper.join(timeout=1.0)
+        return res
+
+    monkeypatch.setattr(pw_mod.select, "select", _interleaving_select)
+
+    result = manager.run_ptt_turn(max_capture_seconds=5.0, speak_response=True)
+    assert triggered is True
+    assert result.spoken is False
+    assert result.interrupted is True
+    assert tts.utterances == []
+    assert len(det_spawned) == 1
+    assert det_spawned[0].poll() is not None
+    assert det_spawned[0].stdout is not None and det_spawned[0].stdout.closed
+
+    fd_after = _open_fd_count()
+    if fd_before >= 0 and fd_after >= 0:
+        assert fd_after == fd_before, f"FD leak detected: before={fd_before}, after={fd_after}"
 
 
 def test_flush_latency_under_50ms_on_live_subprocess() -> None:

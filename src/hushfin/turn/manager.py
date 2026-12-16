@@ -279,6 +279,22 @@ class TurnManager:
             with self._lock:
                 self._turn_count += 1
                 flush_ms = self._last_flush_ms
+            if self._audit is not None:
+                self._audit.log_event(
+                    "ptt_turn",
+                    {
+                        "language": transcript.language,
+                        "stt_provider": transcript.provider,
+                        "stt_model": transcript.model,
+                        "stt_latency_ms": round(transcript.latency_ms, 3),
+                        "transcript": redacted_text,
+                        "response": "",
+                        "spoken": False,
+                        "interrupted": True,
+                        "playback_ms": 0.0,
+                        "keep_audio": self._keep_audio,
+                    },
+                )
             return TurnResult(
                 transcript=transcript,
                 redacted_text=redacted_text,

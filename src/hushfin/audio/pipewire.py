@@ -397,6 +397,8 @@ class PipeWireAudioIO:
                     if proc.poll() is not None:
                         break
                     continue
+                if stop_event.is_set() or self._flush_seq != start_flush_seq:
+                    break
                 nbytes = os.readv(fd, [read_buf])
                 if nbytes <= 0:
                     break
@@ -528,9 +530,9 @@ class PipeWireAudioIO:
             cap_proc = self._active_capture_proc
             self._active_capture_proc = None
         if play_proc is not None:
-            self._terminate_process(play_proc)
+            self._terminate_process(play_proc, close_pipes=False)
         if cap_proc is not None:
-            self._terminate_process(cap_proc)
+            self._terminate_process(cap_proc, close_pipes=False)
         return (time.perf_counter() - t0) * 1000.0
 
     def release_buffer(self, buffer: bytearray) -> None:
@@ -557,9 +559,16 @@ class PipeWireAudioIO:
                     except (OSError, ValueError, RuntimeError):
                         pass
 
-    def _terminate_process(self, proc: subprocess.Popen[bytes]) -> None:
+    def _terminate_process(
+        self,
+        proc: subprocess.Popen[bytes],
+        *,
+        close_pipes: bool = True,
+    ) -> None:
         # Terminate/kill the subprocess BEFORE closing pipes so concurrent stdin writes
         # on another thread cannot raise ValueError/RuntimeError before SIGTERM is sent.
+        # Cross-thread callers (such as `flush()`) pass `close_pipes=False` so parent pipe
+        # FD closure stays exclusively in the owning thread's `finally:` block.
         if proc.poll() is None:
             try:
                 proc.terminate()
@@ -576,9 +585,10 @@ class PipeWireAudioIO:
                     proc.wait(timeout=0.5)
                 except subprocess.TimeoutExpired:
                     pass
-        for stream in (proc.stdin, proc.stdout, proc.stderr):
-            if stream is not None:
-                try:
-                    stream.close()
-                except (OSError, ValueError, RuntimeError):
-                    pass
+        if close_pipes:
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except (OSError, ValueError, RuntimeError):
+                        pass

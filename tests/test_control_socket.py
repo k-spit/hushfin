@@ -150,6 +150,41 @@ def test_symlink_socket_and_symlink_parent_rejected(short_sock_dir: Path) -> Non
     srv_parent.close()
 
 
+def test_runtime_fallback_grandparent_created_0700_and_validated_before_parent(
+    short_sock_dir: Path,
+) -> None:
+    # R-4: `hushfin-runtime-<uid>` grandparent must be created with 0o700 and validated BEFORE
+    # creating the nested `hushfin/` parent directory.
+    uid = os.getuid()
+    gp_dir = short_sock_dir / f"hushfin-runtime-{uid}"
+    sock_path = gp_dir / "hushfin" / "c.sock"
+    assert not gp_dir.exists()
+
+    with ControlSocketServer(sock_path, on_stop=lambda: 0.0, install_sigusr1=False):
+        assert stat.S_IMODE(gp_dir.stat().st_mode) == 0o700
+        assert stat.S_IMODE(sock_path.parent.stat().st_mode) == 0o700
+        assert stat.S_IMODE(sock_path.stat().st_mode) == 0o600
+
+    # If the `hushfin-runtime-<uid>` grandparent is a symlink, start() must fail closed WITHOUT
+    # creating `hushfin/` inside the symlink target.
+    decoy_target = short_sock_dir / "decoy_target"
+    decoy_target.mkdir(mode=0o700)
+    symlink_base = short_sock_dir / "sym_base"
+    symlink_base.mkdir(mode=0o700)
+    symlink_gp = symlink_base / f"hushfin-runtime-{uid}"
+    symlink_gp.symlink_to(decoy_target)
+
+    bad_srv = ControlSocketServer(
+        symlink_gp / "hushfin" / "c.sock",
+        on_stop=lambda: 0.0,
+        install_sigusr1=False,
+    )
+    with pytest.raises(ControlSocketError, match="real directory"):
+        bad_srv.start()
+    bad_srv.close()
+    assert not (decoy_target / "hushfin").exists()
+
+
 def test_idle_and_slowloris_clients_do_not_crash_or_block_stop(short_sock_dir: Path) -> None:
     # B-1: Idle/non-newline/slowloris peers must never crash server or delay STOP >= 50 ms.
     sock_path = short_sock_dir / "b1" / "c.sock"

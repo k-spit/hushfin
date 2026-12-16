@@ -69,15 +69,23 @@ def test_onnx_asr_odd_byte_alignment_waveform_zeroing_and_auto_model_switching(
     loaded_models: list[str] = []
     seen_waveforms: list[Any] = []
 
+    allocated_float_arrays: list[Any] = []
+
     class _FakeArray:
         def __init__(self, values: list[float]) -> None:
             self.values = values
 
         def astype(self, _dtype: Any) -> _FakeArray:
-            return _FakeArray([float(v) for v in self.values])
+            arr = _FakeArray([float(v) for v in self.values])
+            allocated_float_arrays.append(arr)
+            return arr
+
+        def __itruediv__(self, divisor: float) -> _FakeArray:
+            self.values = [v / divisor for v in self.values]
+            return self
 
         def __truediv__(self, divisor: float) -> _FakeArray:
-            return _FakeArray([v / divisor for v in self.values])
+            raise AssertionError("Expected in-place /= scaling to avoid unzeroed transient copy")
 
         def fill(self, val: float) -> None:
             self.values = [val for _ in self.values]
@@ -139,8 +147,9 @@ def test_onnx_asr_odd_byte_alignment_waveform_zeroing_and_auto_model_switching(
     assert t_en_2.model == "nemo-parakeet-tdt-0.6b-v3"
     assert loaded_models == ["nemo-parakeet-tdt-0.6b-v3", "nemo-canary-1b-v2"]
 
-    # All float32 waveforms must be wiped with 0.0 in finally:.
+    # All float32 waveforms (including the original astype allocation) must be wiped with 0.0.
     assert len(seen_waveforms) == 3
+    assert allocated_float_arrays == seen_waveforms
     for wf in seen_waveforms:
         assert all(v == 0.0 for v in wf.values)
 

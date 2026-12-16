@@ -89,7 +89,41 @@ class ControlSocketServer:
     def _prepare_socket_path(self) -> None:
         uid = os.getuid()
         parent = self._socket_path.parent
-        parent.mkdir(mode=stat.S_IRWXU, parents=True, exist_ok=True)
+        grandparent = parent.parent
+
+        # If using the predictable tempdir fallback `hushfin-runtime-<uid>`, create and validate
+        # it with mode 0700 BEFORE creating `parent` inside it.
+        if grandparent.name == f"hushfin-runtime-{uid}":
+            try:
+                grandparent.mkdir(mode=stat.S_IRWXU, parents=True, exist_ok=True)
+            except OSError as exc:
+                raise ControlSocketError(
+                    f"Failed creating runtime fallback directory {grandparent}: {exc}"
+                ) from exc
+            try:
+                gp_st = os.lstat(grandparent)
+            except OSError as exc:
+                raise ControlSocketError(
+                    f"Failed inspecting runtime fallback directory {grandparent}: {exc}"
+                ) from exc
+            if stat.S_ISLNK(gp_st.st_mode) or not stat.S_ISDIR(gp_st.st_mode):
+                raise ControlSocketError(
+                    f"Runtime fallback directory {grandparent} must be a real directory."
+                )
+            if gp_st.st_uid != uid:
+                raise ControlSocketError(
+                    f"Runtime fallback directory {grandparent} is owned by uid {gp_st.st_uid}, "
+                    f"expected {uid}."
+                )
+            if stat.S_IMODE(gp_st.st_mode) != stat.S_IRWXU:
+                os.chmod(grandparent, stat.S_IRWXU)
+
+        try:
+            parent.mkdir(mode=stat.S_IRWXU, parents=True, exist_ok=True)
+        except OSError as exc:
+            raise ControlSocketError(
+                f"Failed creating control socket directory {parent}: {exc}"
+            ) from exc
         try:
             parent_st = os.lstat(parent)
         except OSError as exc:
@@ -107,22 +141,6 @@ class ControlSocketServer:
             )
         if stat.S_IMODE(parent_st.st_mode) != stat.S_IRWXU:
             os.chmod(parent, stat.S_IRWXU)
-
-        # If using the predictable tempdir fallback `hushfin-runtime-<uid>`, verify it as well.
-        grandparent = parent.parent
-        if grandparent.name == f"hushfin-runtime-{uid}":
-            gp_st = os.lstat(grandparent)
-            if stat.S_ISLNK(gp_st.st_mode) or not stat.S_ISDIR(gp_st.st_mode):
-                raise ControlSocketError(
-                    f"Runtime fallback directory {grandparent} must be a real directory."
-                )
-            if gp_st.st_uid != uid:
-                raise ControlSocketError(
-                    f"Runtime fallback directory {grandparent} is owned by uid {gp_st.st_uid}, "
-                    f"expected {uid}."
-                )
-            if stat.S_IMODE(gp_st.st_mode) != stat.S_IRWXU:
-                os.chmod(grandparent, stat.S_IRWXU)
 
         try:
             sock_st = os.lstat(self._socket_path)
