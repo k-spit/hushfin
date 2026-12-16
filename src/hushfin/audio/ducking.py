@@ -675,8 +675,8 @@ class StreamDucker:
                 if self._session != session or not self._active:
                     ready.set()
                     return False
+                thread.start()
                 self._thread = thread
-            thread.start()
         except RuntimeError as exc:  # pragma: no cover - thread start failure is exotic
             self._report_error(f"could not start ducking thread: {exc}")
             ready.set()

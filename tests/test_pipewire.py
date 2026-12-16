@@ -16,6 +16,7 @@ import pytest
 
 from hushfin.audio import pipewire as pw_mod
 from hushfin.audio.pipewire import (
+    PLAYBACK_MEDIA_ROLE,
     AmbiguousTargetNodeError,
     PipeWireAudioIO,
     PipeWireDiscovery,
@@ -300,6 +301,8 @@ def test_subprocess_args_bind_explicit_target_nodes() -> None:
     assert recorded_cmds[1] == [
         "/usr/bin/pw-play",
         "--target=alsa_output.usb-Logitech_Inc_Logitech_H570e_Stereo_00000000-00.analog-stereo",
+        "--media-role",
+        PLAYBACK_MEDIA_ROLE,
         "--rate",
         "24000",
         "--channels",
@@ -310,6 +313,72 @@ def test_subprocess_args_bind_explicit_target_nodes() -> None:
     ]
     # NB-2: stderr redirected to DEVNULL so no pipe FD leak or buffer deadlock can occur.
     assert recorded_stderrs == [subprocess.DEVNULL, subprocess.DEVNULL]
+
+
+def test_play_stream_assigns_non_music_media_role_across_rate_changes() -> None:
+    """`pw-play` uses dedicated non-Music/non-Notification role so WirePlumber never ducks it."""
+    assert PLAYBACK_MEDIA_ROLE == "Assistant"
+    assert PLAYBACK_MEDIA_ROLE.lower() not in {"music", "notification"}
+
+    envs: list[dict[str, str]] = []
+    discovery = PipeWireDiscovery(
+        input_pattern="Logitech_H570e",
+        output_pattern="Logitech_H570e",
+        pactl_binary="/usr/bin/pactl",
+        runner=_make_pactl_runner(_SAMPLE_SOURCES, _SAMPLE_SINKS, envs),
+    )
+    recorded_cmds: list[list[str]] = []
+
+    def _fake_popen(cmd: list[str], **kwargs: Any) -> subprocess.Popen[bytes]:
+        recorded_cmds.append(cmd)
+        return subprocess.Popen(
+            [sys.executable, "-c", "import sys; sys.stdin.buffer.read()"],
+            stdin=kwargs.get("stdin"),
+            stdout=kwargs.get("stdout"),
+            stderr=kwargs.get("stderr"),
+        )
+
+    audio = PipeWireAudioIO(
+        discovery=discovery,
+        pw_play_binary="/usr/bin/pw-play",
+        popen_factory=_fake_popen,
+    )
+    chunks = iter(
+        [
+            PcmChunk(data=b"\x00\x00" * 120, sample_rate=22050, channels=1),
+            PcmChunk(data=b"\x00\x00" * 160, sample_rate=24000, channels=2),
+        ]
+    )
+    elapsed_ms = audio.play_stream(chunks)
+    assert elapsed_ms >= 0.0
+    assert recorded_cmds == [
+        [
+            "/usr/bin/pw-play",
+            "--target=alsa_output.usb-Logitech_Inc_Logitech_H570e_Stereo_00000000-00.analog-stereo",
+            "--media-role",
+            "Assistant",
+            "--rate",
+            "22050",
+            "--channels",
+            "1",
+            "--format",
+            "s16",
+            "-",
+        ],
+        [
+            "/usr/bin/pw-play",
+            "--target=alsa_output.usb-Logitech_Inc_Logitech_H570e_Stereo_00000000-00.analog-stereo",
+            "--media-role",
+            "Assistant",
+            "--rate",
+            "24000",
+            "--channels",
+            "2",
+            "--format",
+            "s16",
+            "-",
+        ],
+    ]
 
 
 def test_play_stream_terminates_process_when_iterator_raises_mid_stream() -> None:

@@ -14,6 +14,11 @@ from typing import Any, Literal
 
 from hushfin.interfaces import AudioDevice, AudioHealth, PcmChunk
 
+# Tag Hushfin's own `pw-play` playback with a dedicated non-Music media role so WirePlumber's
+# `restore-stream` rule for `media.role:Music` never initializes Hushfin's spoken reply/cues at a
+# ducked background music player's volume (nor inherits lowered desktop `Notification` volumes).
+PLAYBACK_MEDIA_ROLE = "Assistant"
+
 
 class PipeWireError(RuntimeError):
     """Base error for PipeWire discovery or audio streaming failures."""
@@ -460,6 +465,8 @@ class PipeWireAudioIO:
                     cmd = [
                         pw_play,
                         f"--target={output_dev.name}",
+                        "--media-role",
+                        PLAYBACK_MEDIA_ROLE,
                         "--rate",
                         str(current_rate),
                         "--channels",
