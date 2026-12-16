@@ -1,0 +1,108 @@
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "hushfin"
+version = "0.1.0a1"
+description = "Voice and Wayland perception/control companion for Orca NEXUS."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.12"
+authors = [{ name = "k-spit" }]
+keywords = [
+  "voice",
+  "wayland",
+  "pipewire",
+  "stt",
+  "tts",
+  "orca",
+  "nexus",
+  "assistant",
+  "security",
+]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Environment :: Console",
+  "Intended Audience :: Developers",
+  "Operating System :: POSIX :: Linux",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Multimedia :: Sound/Audio :: Speech",
+  "Topic :: Security",
+  "Typing :: Typed",
+]
+dependencies = []
+
+[project.optional-dependencies]
+local-stt = [
+  "onnx-asr>=0.7",
+  "onnxruntime>=1.20",
+  "numpy>=1.26",
+]
+local-tts = [
+  "piper-tts>=1.2",
+  "onnxruntime>=1.20",
+  "numpy>=1.26",
+]
+cordon = [
+  "mcp-cordon>=0.2.0",
+]
+voice = [
+  "hushfin[local-stt,local-tts]",
+]
+dev = [
+  "pytest>=8.0",
+  "pytest-asyncio>=0.24",
+  "ruff>=0.8",
+  "mypy>=1.13",
+  "twine>=6.0",
+]
+
+[project.scripts]
+hushfin = "hushfin.cli:main"
+hushfin-ctl = "hushfin.ctl:main"
+
+[project.urls]
+Homepage = "https://github.com/k-spit/hushfin"
+Repository = "https://github.com/k-spit/hushfin"
+Issues = "https://github.com/k-spit/hushfin/issues"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/hushfin"]
+
+[tool.hatch.build.targets.sdist]
+include = [
+  "/src",
+  "/tests",
+  "/README.md",
+  "/ARCHITECTURE.md",
+  "/ROADMAP.md",
+  "/SECURITY.md",
+  "/BENCHMARKS.md",
+  "/LICENSE",
+  "/pyproject.toml",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "W", "UP", "B"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+warn_unused_ignores = true
+warn_unreachable = true
+mypy_path = "src"
+packages = ["hushfin"]

@@ -1,0 +1,470 @@
+"""Main CLI entrypoint for Hushfin (`hushfin doctor|status|listen|stop|bench`)."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import platform
+import shutil
+import sys
+import threading
+import time
+from collections.abc import Iterator, Sequence
+from dataclasses import asdict
+from pathlib import Path
+from typing import Any
+
+from hushfin import __version__
+from hushfin.audio.pipewire import PipeWireAudioIO, PipeWireDiscovery
+from hushfin.bench import run_m1_benchmarks
+from hushfin.config import HushfinConfig, load_config
+from hushfin.control.socket import ControlSocketError, ControlSocketServer, send_control_command
+from hushfin.interfaces import AudioHealth, LanguageCode, PcmChunk, SttProvider, TtsProvider
+from hushfin.orca.adapter import OrcaAdapterError, OrcaCliReadAdapter, resolve_orca_cli_binary
+from hushfin.security.audit import AuditLogger
+from hushfin.security.redaction import HushfinRedactor, is_mcp_cordon_available
+from hushfin.turn.manager import TurnManager, run_interactive_listen
+from hushfin.voice.stt import MockStt, OnnxAsrStt, is_local_stt_available
+from hushfin.voice.tts import LocalOnnxTts, MockTts, SynthToneTts, is_local_tts_available
+
+
+class DryRunAudioIO:
+    """In-memory audio I/O for `--dry-run` verification without touching hardware devices."""
+
+    def __init__(self, *, discovery: PipeWireDiscovery | None = None) -> None:
+        self._discovery = discovery
+        self._flush_event = threading.Event()
+
+    def target_nodes(self) -> tuple[str | None, str | None]:
+        return ("dry-run-input", "dry-run-output")
+
+    def check_health(self) -> AudioHealth:
+        if self._discovery is not None:
+            return self._discovery.check_health()
+        return AudioHealth(ok=True, input_device=None, output_device=None)
+
+    def capture_16k(
+        self,
+        stop_event: threading.Event,
+        *,
+        max_seconds: float = 30.0,
+    ) -> bytearray:
+        stop_event.wait(timeout=min(0.05, max_seconds))
+        return bytearray(3200)
+
+    def play_stream(
+        self,
+        chunks: Iterator[PcmChunk],
+        *,
+        cancel_event: threading.Event | None = None,
+    ) -> float:
+        t0 = time.perf_counter()
+        self._flush_event.clear()
+        for chunk in chunks:
+            if self._flush_event.is_set() or (cancel_event is not None and cancel_event.is_set()):
+                break
+            _ = len(chunk.data)
+        return (time.perf_counter() - t0) * 1000.0
+
+    def flush(self) -> float:
+        t0 = time.perf_counter()
+        self._flush_event.set()
+        return (time.perf_counter() - t0) * 1000.0
+
+
+def run_doctor(config: HushfinConfig) -> dict[str, Any]:
+    """Run non-mutating environment, PipeWire, Orca CLI, and dependency diagnostics."""
+    discovery = PipeWireDiscovery(
+        input_pattern=config.input_node_pattern,
+        output_pattern=config.output_node_pattern,
+    )
+    audio_health = discovery.check_health()
+
+    orca_ok = False
+    orca_binary: str | None = None
+    orca_error: str | None = None
+    try:
+        orca_binary = resolve_orca_cli_binary(config.orca_cli_path)
+        orca_ok = True
+    except OrcaAdapterError as exc:
+        orca_error = str(exc)
+
+    pw_record = shutil.which("pw-record")
+    pw_play = shutil.which("pw-play")
+    pactl = shutil.which("pactl")
+
+    redactor = HushfinRedactor(exclude_projects=config.exclude_projects)
+    cordon_available = is_mcp_cordon_available()
+    local_stt_available = is_local_stt_available()
+    local_tts_available = is_local_tts_available()
+
+    checks_ok = bool(
+        pw_record is not None
+        and pw_play is not None
+        and pactl is not None
+        and audio_health.ok
+        and orca_ok
+    )
+
+    return {
+        "ok": checks_ok,
+        "version": __version__,
+        "python": {
+            "version": platform.python_version(),
+            "ok": sys.version_info >= (3, 12),
+        },
+        "binaries": {
+            "pw_record": pw_record is not None,
+            "pw_play": pw_play is not None,
+            "pactl": pactl is not None,
+        },
+        "pipewire": {
+            "ok": audio_health.ok,
+            "input_pattern": config.input_node_pattern,
+            "output_pattern": config.output_node_pattern,
+            "input_device": asdict(audio_health.input_device)
+            if audio_health.input_device
+            else None,
+            "output_device": asdict(audio_health.output_device)
+            if audio_health.output_device
+            else None,
+            "warnings": list(audio_health.warnings),
+            "errors": list(audio_health.errors),
+        },
+        "orca": {
+            "ok": orca_ok,
+            "binary_resolved": orca_binary is not None,
+            "not_gnome_screen_reader": orca_ok,
+            "bot_name": config.orca_bot_name,
+            "error": orca_error,
+        },
+        "security": {
+            "mcp_cordon_available": cordon_available,
+            "active_redaction_backend": redactor.backend,
+            "keep_audio": config.keep_audio,
+            "audit_dir": str(config.audit_dir),
+            "control_socket_path": str(config.control_socket_path),
+        },
+        "voice_extras": {
+            "local_stt_available": local_stt_available,
+            "local_tts_available": local_tts_available,
+        },
+    }
+
+
+def _print_doctor_human(report: dict[str, Any]) -> None:
+    print(f"Hushfin doctor (v{report['version']}) — overall ok={report['ok']}")
+    print(f"  Python: {report['python']['version']}")
+    bins = report["binaries"]
+    print(
+        f"  PipeWire CLI: pactl={bins['pactl']} pw-record={bins['pw_record']} "
+        f"pw-play={bins['pw_play']}"
+    )
+    pw = report["pipewire"]
+    in_dev = pw["input_device"]
+    out_dev = pw["output_device"]
+    print(
+        f"  PipeWire input ({pw['input_pattern']}): "
+        f"{in_dev['name'] + ' (muted=' + str(in_dev['mute']) + ')' if in_dev else 'NOT FOUND'}"
+    )
+    print(
+        f"  PipeWire output ({pw['output_pattern']}): "
+        f"{out_dev['name'] + ' (muted=' + str(out_dev['mute']) + ')' if out_dev else 'NOT FOUND'}"
+    )
+    for warn in pw["warnings"]:
+        print(f"  WARNING: {warn}")
+    for err in pw["errors"]:
+        print(f"  ERROR: {err}")
+    orca = report["orca"]
+    print(
+        f"  Orca CLI (read-only): ok={orca['ok']} "
+        f"not_screen_reader={orca['not_gnome_screen_reader']}"
+    )
+    if orca["error"]:
+        print(f"  Orca error: {orca['error']}")
+    sec = report["security"]
+    print(
+        f"  Security: redaction={sec['active_redaction_backend']} "
+        f"mcp_cordon={sec['mcp_cordon_available']} keep_audio={sec['keep_audio']}"
+    )
+    vx = report["voice_extras"]
+    print(
+        f"  Voice extras: local_stt={vx['local_stt_available']} "
+        f"local_tts={vx['local_tts_available']}"
+    )
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="hushfin",
+        description="Hushfin — Voice and Wayland companion for Orca NEXUS (Milestone 1).",
+    )
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"hushfin {__version__}",
+    )
+    parser.add_argument(
+        "--config",
+        type=Path,
+        default=None,
+        help="Path to optional config.toml (default: $XDG_CONFIG_HOME/hushfin/config.toml).",
+    )
+
+    subparsers = parser.add_subparsers(dest="subcommand", required=True)
+
+    p_doctor = subparsers.add_parser("doctor", help="Inspect PipeWire, Orca CLI, and voice extras.")
+    p_doctor.add_argument("--json", action="store_true", dest="as_json", help="Output JSON.")
+
+    p_status = subparsers.add_parser(
+        "status",
+        help="Fetch a strictly read-only Orca NEXUS status snapshot.",
+    )
+    p_status.add_argument(
+        "--speak",
+        action="store_true",
+        help="Play a status notification tone/speech to the matched PipeWire headset output only.",
+    )
+    p_status.add_argument("--json", action="store_true", dest="as_json", help="Output JSON.")
+
+    p_listen = subparsers.add_parser("listen", help="Start Push-to-Talk local voice loop.")
+    p_listen.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Run with MockStt + SynthToneTts/in-memory audio for unattended verification.",
+    )
+    p_listen.add_argument(
+        "--lang",
+        choices=("en", "de", "auto"),
+        default=None,
+        help="Language override (en, de, or auto).",
+    )
+    p_listen.add_argument(
+        "--once",
+        action="store_true",
+        help="Execute a single PTT turn and exit.",
+    )
+    p_listen.add_argument(
+        "--stt-model",
+        default="parakeet:v3",
+        help="Local STT model alias (parakeet:v3 or canary:180m-flash).",
+    )
+    p_listen.add_argument(
+        "--tts-model",
+        type=Path,
+        default=None,
+        help="Optional Piper ONNX voice model path; defaults to SynthToneTts if omitted.",
+    )
+    p_listen.add_argument(
+        "--socket",
+        type=Path,
+        default=None,
+        help="Override local Unix control socket path.",
+    )
+
+    p_stop = subparsers.add_parser("stop", help="Send emergency STOP to running Hushfin daemon.")
+    p_stop.add_argument("--socket", type=Path, default=None, help="Override control socket path.")
+    p_stop.add_argument("--json", action="store_true", dest="as_json", help="Output JSON.")
+
+    p_bench = subparsers.add_parser(
+        "bench",
+        help="Run non-destructive Milestone 1 latency benchmarks.",
+    )
+    p_bench.add_argument("--runs", type=int, default=20, help="Measured runs per metric.")
+    p_bench.add_argument(
+        "--output",
+        type=Path,
+        default=None,
+        help="Write JSON benchmark report to this path.",
+    )
+    p_bench.add_argument(
+        "--mock-audio",
+        action="store_true",
+        help="Use in-memory audio instead of PipeWire output node (for headless CI).",
+    )
+
+    return parser
+
+
+def _cmd_doctor(config: HushfinConfig, *, as_json: bool) -> int:
+    report = run_doctor(config)
+    if as_json:
+        print(json.dumps(report, indent=2))
+    else:
+        _print_doctor_human(report)
+    return 0 if report["ok"] else 1
+
+
+def _cmd_status(config: HushfinConfig, *, speak: bool, as_json: bool) -> int:
+    redactor = HushfinRedactor(exclude_projects=config.exclude_projects)
+    orca = OrcaCliReadAdapter(
+        cli_path=config.orca_cli_path,
+        bot_name=config.orca_bot_name,
+        redactor=redactor,
+    )
+    snapshot = orca.fetch_status_snapshot()
+    audit = AuditLogger(config.audit_dir, redactor=redactor)
+    audit.log_event(
+        "orca_readonly_status",
+        {
+            "ok": snapshot.ok,
+            "open_item_count": snapshot.open_item_count,
+            "waiting_item_count": snapshot.waiting_item_count,
+            "working_agent_count": snapshot.working_agent_count,
+            "query_latency_ms": round(snapshot.query_latency_ms, 3),
+            "speech_summary": snapshot.speech_summary,
+        },
+    )
+
+    if speak and snapshot.speech_summary:
+        audio = PipeWireAudioIO(
+            input_pattern=config.input_node_pattern,
+            output_pattern=config.output_node_pattern,
+            keep_audio=config.keep_audio,
+        )
+        tts = SynthToneTts(duration_ms=250.0, amplitude=0.04)
+        audio.play_stream(tts.synthesize_stream(snapshot.speech_summary))
+
+    if as_json:
+        print(json.dumps(asdict(snapshot), indent=2))
+    else:
+        print(snapshot.speech_summary)
+        for err in snapshot.errors:
+            print(f"error: {err}", file=sys.stderr)
+    return 0 if snapshot.ok else 1
+
+
+def _cmd_listen(
+    config: HushfinConfig,
+    *,
+    dry_run: bool,
+    lang: LanguageCode | None,
+    once: bool,
+    stt_model: str,
+    tts_model: Path | None,
+    socket_override: Path | None,
+) -> int:
+    active_lang: LanguageCode = lang if lang is not None else config.language
+    redactor = HushfinRedactor(exclude_projects=config.exclude_projects)
+    audit = AuditLogger(config.audit_dir, redactor=redactor)
+    orca = OrcaCliReadAdapter(
+        cli_path=config.orca_cli_path,
+        bot_name=config.orca_bot_name,
+        redactor=redactor,
+    )
+
+    audio: PipeWireAudioIO | DryRunAudioIO
+    stt: SttProvider
+    tts: TtsProvider
+    if dry_run:
+        audio = DryRunAudioIO()
+        stt = MockStt(("What is NEXUS waiting on?",))
+        tts = MockTts()
+    else:
+        audio = PipeWireAudioIO(
+            input_pattern=config.input_node_pattern,
+            output_pattern=config.output_node_pattern,
+            keep_audio=config.keep_audio,
+        )
+        stt = OnnxAsrStt(model=stt_model)
+        if tts_model is not None:
+            tts = LocalOnnxTts(model_path=tts_model)
+        else:
+            tts = SynthToneTts()
+
+    manager = TurnManager(
+        audio=audio,
+        stt=stt,
+        tts=tts,
+        redactor=redactor,
+        audit_logger=audit,
+        orca_read=orca,
+        keep_audio=config.keep_audio,
+        language=active_lang,
+    )
+
+    sock_path = socket_override if socket_override is not None else config.control_socket_path
+    with ControlSocketServer(
+        sock_path,
+        on_stop=manager.emergency_stop,
+        on_status=manager.status_dict,
+    ):
+        run_interactive_listen(
+            manager,
+            dry_run=dry_run,
+            once=once,
+            language=active_lang,
+            orca_read=orca,
+        )
+    return 0
+
+
+def _cmd_stop(config: HushfinConfig, *, socket_override: Path | None, as_json: bool) -> int:
+    sock_path = socket_override if socket_override is not None else config.control_socket_path
+    try:
+        resp = send_control_command(sock_path, "STOP")
+    except ControlSocketError as exc:
+        if as_json:
+            print(json.dumps({"ok": False, "command": "STOP", "detail": str(exc)}))
+        else:
+            print(f"error: {exc}", file=sys.stderr)
+        return 1
+
+    if as_json:
+        print(json.dumps(asdict(resp)))
+    else:
+        print(f"STOP: {resp.detail} (state={resp.state})")
+    return 0 if resp.ok else 1
+
+
+def _cmd_bench(
+    config: HushfinConfig,
+    *,
+    runs: int,
+    output: Path | None,
+    mock_audio: bool,
+) -> int:
+    audio = DryRunAudioIO() if mock_audio else None
+    report = run_m1_benchmarks(
+        config,
+        runs=max(1, runs),
+        audio=audio,
+        output_path=output,
+    )
+    print(json.dumps(report, indent=2))
+    return 0
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    config = load_config(args.config)
+
+    if args.subcommand == "doctor":
+        return _cmd_doctor(config, as_json=args.as_json)
+    if args.subcommand == "status":
+        return _cmd_status(config, speak=args.speak, as_json=args.as_json)
+    if args.subcommand == "listen":
+        return _cmd_listen(
+            config,
+            dry_run=args.dry_run,
+            lang=args.lang,
+            once=args.once,
+            stt_model=args.stt_model,
+            tts_model=args.tts_model,
+            socket_override=args.socket,
+        )
+    if args.subcommand == "stop":
+        return _cmd_stop(config, socket_override=args.socket, as_json=args.as_json)
+    if args.subcommand == "bench":
+        return _cmd_bench(
+            config,
+            runs=args.runs,
+            output=args.output,
+            mock_audio=args.mock_audio,
+        )
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

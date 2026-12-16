@@ -1,6 +1,6 @@
 # Hushfin — Voice & Wayland Companion for Orca NEXUS
 
-> **Status:** Phase 0 (Research & Architecture) complete and ADR-001 accepted; **Phase 1 (Milestone 1 — `v0.1.0a1`) in progress** (MIT open-source).
+> **Status:** **Milestone 1 (`v0.1.0a1`) implemented** — stdlib-only core package, fail-closed PipeWire H570e targeting, `< 30 ms` local barge-in / emergency stop, strictly read-only `orca-ide` adapter, `mcp-cordon` redaction, and verified local benchmark harness (MIT open-source). Interactive spoken H570e microphone capture remains pending owner manual unmute and live speech check (H570e input is intentionally left untouched by safety policy).
 
 **Hushfin** is a native, voice-controlled interface and GNOME Wayland perception/desktop-control companion that extends our existing **Orca** (`v1.4.308`) and **NEXUS** orchestration stack on Ubuntu `24.04.5 LTS`.
 
@@ -48,6 +48,56 @@ flowchart LR
 | Local Compute | `AMD Ryzen 7 5700X3D` (8C/16T), `62 GiB` RAM, `Radeon RX 6800/6800 XT` + `GeForce GTX 1070`, `rustc 1.86.0`, `python 3.12.3`, `node v24.15.0` |
 | Remote Inference | Remote GPU server (RTX 3090 via loopback tunnel `http://127.0.0.1:18188/v1`) serving `qwen4-35b-a3b` (`n_ctx=65536`, text-only) |
 | Orchestrator | Orca IDE `1.4.308` (`orca-ide`, `orca-computer-use-linux 1.0.0`) + NEXUS Home Chat |
+
+---
+
+## Installation & Quickstart (`v0.1.0a1`)
+
+Hushfin targets **Python 3.12+** with a zero-dependency standard-library core and opt-in extras:
+
+```bash
+# Minimal core CLI (PipeWire targeting, Unix control socket, read-only Orca adapter, SynthToneTts)
+pip install hushfin
+
+# Optional local CPU ONNX speech extras (verified on Python 3.12 Linux x86_64)
+pip install 'hushfin[local-stt]'   # onnx-asr, onnxruntime, numpy
+pip install 'hushfin[local-tts]'   # piper-tts, onnxruntime, numpy
+pip install 'hushfin[voice]'       # local-stt + local-tts
+pip install 'hushfin[cordon]'      # mcp-cordon secret redaction engine
+```
+
+### Milestone 1 CLI Commands
+
+```bash
+# Inspect PipeWire H570e node matching, mute warnings, Orca CLI guard, and extras (read-only)
+hushfin doctor
+hushfin doctor --json
+
+# Read-only NEXUS status snapshot (never mutates Orca items or workers)
+hushfin status
+hushfin status --json
+hushfin status --speak
+
+# Push-to-Talk local voice loop (use --dry-run --once for unattended verification)
+hushfin listen --dry-run --once --lang en
+hushfin listen --lang en
+
+# Local emergency stop & control socket inspection (< 30 ms p50 playback flush)
+hushfin stop
+hushfin-ctl ping
+hushfin-ctl status
+hushfin-ctl stop
+
+# Reproducible non-destructive Milestone 1 latency benchmark suite
+hushfin bench --runs 20 --output benchmarks/results/m1-2026-12-16.json
+```
+
+### Verified Milestone 1 Highlights (2026-12-16)
+
+- **Barge-in / `STOP` + PipeWire `H570e` flush (`n = 20`):** `24.21 ms` p50 / `28.69 ms` p95 (`<= 30 / 50 ms` target **PASS**).
+- **Read-only Orca status (`bot item list` + `agent list`, concurrent, `n = 20`):** `250.15 ms` p50 / `260.32 ms` p95 (full 4-call snapshot `269.55 ms` p50).
+- **`mcp-cordon` redaction (`n = 20`):** `0.047 ms` p50 / `0.061 ms` p95 (`100%` synthetic secrets redacted).
+- **Pending owner verification:** Live spoken microphone PTT capture on the Logitech H570e once the owner manually unmutes the H570e input source.
 
 ---
 

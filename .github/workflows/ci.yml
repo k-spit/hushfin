@@ -1,0 +1,53 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+
+jobs:
+  test-and-package:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.12", "3.13"]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Create virtual environment and install dependencies
+        run: |
+          uv venv --python ${{ matrix.python-version }} .venv
+          uv pip install --python .venv/bin/python -e ".[dev]"
+          uv pip install --python .venv/bin/python "git+https://github.com/k-spit/mcp-cordon.git@main#subdirectory=packages/py"
+
+      - name: Lint with ruff
+        run: .venv/bin/ruff check src tests
+
+      - name: Type check with mypy
+        run: .venv/bin/mypy src
+
+      - name: Run pytest
+        run: .venv/bin/pytest -v
+
+      - name: Build sdist and wheel
+        run: uv build
+
+      - name: Validate distributions with twine
+        run: .venv/bin/twine check dist/*
+
+      - name: Isolated wheel CLI smoke test
+        run: |
+          uv venv --python ${{ matrix.python-version }} /tmp/hushfin-smoke-venv
+          uv pip install --python /tmp/hushfin-smoke-venv/bin/python --no-deps dist/hushfin-*.whl
+          /tmp/hushfin-smoke-venv/bin/hushfin --version
+          /tmp/hushfin-smoke-venv/bin/hushfin-ctl --help
+          rm -rf /tmp/hushfin-smoke-venv

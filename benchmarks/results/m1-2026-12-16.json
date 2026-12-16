@@ -1,0 +1,86 @@
+{
+  "milestone": "m1",
+  "hushfin_version": "0.1.0a1",
+  "timestamp_utc": "2026-12-16T13:07:25.081642+00:00",
+  "git_sha": "db0249d",
+  "runs": 20,
+  "environment": {
+    "python_version": "3.12.3",
+    "os": "Linux x86_64",
+    "cpu_count": 16,
+    "input_node_pattern": "Logitech_H570e",
+    "output_node_pattern": "Logitech_H570e",
+    "input_node_matched": true,
+    "input_node_muted": true,
+    "output_node_matched": true,
+    "output_node_muted": false,
+    "redaction_backend": "mcp-cordon"
+  },
+  "benchmarks": {
+    "barge_in_stop_flush": {
+      "n": 20,
+      "min_ms": 14.398,
+      "mean_ms": 23.887,
+      "p50_ms": 24.212,
+      "p95_ms": 28.694,
+      "max_ms": 28.703,
+      "target_p50_ms": 30.0,
+      "target_p95_ms": 50.0,
+      "passed": true,
+      "server_flush_only": {
+        "n": 20,
+        "min_ms": 14.075,
+        "mean_ms": 22.658,
+        "p50_ms": 23.989,
+        "p95_ms": 27.701,
+        "max_ms": 27.879,
+        "target_p50_ms": 30.0,
+        "target_p95_ms": 50.0,
+        "passed": true
+      },
+      "errors": []
+    },
+    "orca_readonly_query": {
+      "n": 20,
+      "min_ms": 243.318,
+      "mean_ms": 254.649,
+      "p50_ms": 250.147,
+      "p95_ms": 260.324,
+      "max_ms": 322.176,
+      "target_p50_ms": 200.0,
+      "target_p95_ms": 400.0,
+      "passed": false,
+      "full_4_call_snapshot": {
+        "n": 20,
+        "min_ms": 258.208,
+        "mean_ms": 271.89,
+        "p50_ms": 269.546,
+        "p95_ms": 282.419,
+        "max_ms": 297.84,
+        "target_p50_ms": null,
+        "target_p95_ms": null,
+        "passed": true
+      },
+      "errors": []
+    },
+    "redaction": {
+      "n": 20,
+      "min_ms": 0.046,
+      "mean_ms": 0.05,
+      "p50_ms": 0.047,
+      "p95_ms": 0.061,
+      "max_ms": 0.062,
+      "target_p50_ms": 5.0,
+      "target_p95_ms": 15.0,
+      "passed": true,
+      "backend": "mcp-cordon",
+      "cold_first_call_ms": 0.088,
+      "all_synthetic_secrets_redacted": true
+    }
+  },
+  "notes": [
+    "Non-destructive Milestone 1 benchmark suite.",
+    "Audio playback targeted matched output node only without modifying PipeWire defaults.",
+    "Microphone mute state was intentionally left untouched by policy."
+  ]
+}
