@@ -516,6 +516,7 @@ class StreamDucker:
 
         self._lock = threading.RLock()
         self._ducked: dict[int, DuckRecord] = {}
+        self._recovery_pending = False
         self._active = False
         self._session = 0
         self._started_at = 0.0
@@ -653,6 +654,7 @@ class StreamDucker:
             self._started_at = self._clock()
             self._stop_event = threading.Event()
             stop = self._stop_event
+            self._recovery_pending = bool(self._ducked) or journal_exists(self._journal_path)
         if not self._start_thread:
             return True
         try:
@@ -673,10 +675,6 @@ class StreamDucker:
         return True
 
     def _run_loop(self, session: int, stop: threading.Event) -> None:
-        try:
-            self._recover_leftovers(session)
-        except Exception as exc:
-            self._report_error(exc)
         while not stop.is_set():
             try:
                 if not self.poll_once(session=session):
@@ -692,14 +690,21 @@ class StreamDucker:
             if stop.wait(self._poll_interval_s):
                 return
 
-    def _recover_leftovers(self, session: int) -> None:
-        with self._lock:
-            if self._session != session or not self._active:
-                return
-            if self._ducked:
-                self._restore_locked()
-            elif journal_exists(self._journal_path):
-                self._recover_orphans_locked()
+    def _recover_pending_locked(self) -> bool:
+        """Attempt pending leftover/orphan recovery. True once nothing unrecovered remains."""
+        if self._ducked:
+            ok = self._restore_locked()
+        elif journal_exists(self._journal_path):
+            ok = self._recover_orphans_locked()
+        else:
+            ok = True
+        if ok or (not self._ducked and not journal_exists(self._journal_path)):
+            # Either recovery succeeded, or an untrusted/corrupt journal was dropped so nothing
+            # remains to recover.
+            self._recovery_pending = False
+            return True
+        self._recovery_pending = True
+        return False
 
     def poll_once(self, *, session: int | None = None) -> bool:
         """Duck any new foreign playback streams once. Returns False when the session ended."""
@@ -709,10 +714,17 @@ class StreamDucker:
             if self._clock() - self._started_at >= self._hard_cap_s:
                 self._expire_locked()
                 return False
+            # Never snapshot/duck or overwrite the journal while prior recovery is incomplete.
+            if self._recovery_pending or (
+                not self._ducked and journal_exists(self._journal_path)
+            ):
+                if not self._recover_pending_locked():
+                    return True
             streams = self._list_streams()
             own_pids = self._current_own_pids()
             live_indices = {s.identity.index for s in streams}
             # Forget records of streams that vanished (their restore would be a no-op anyway).
+            pruned = False
             fresh: list[DuckRecord] = []
             for stream in streams:
                 ident = stream.identity
@@ -722,6 +734,7 @@ class StreamDucker:
                         continue
                     # Index reused by a different stream: never touch it based on the old record.
                     del self._ducked[ident.index]
+                    pruned = True
                 if self._is_own_stream(ident, own_pids) or not stream.writable:
                     continue
                 target = compute_target_volumes(stream.volumes, self._level)
@@ -730,7 +743,10 @@ class StreamDucker:
                 fresh.append(DuckRecord(identity=ident, original=stream.volumes, target=target))
             for idx in [i for i in self._ducked if i not in live_indices]:
                 del self._ducked[idx]
+                pruned = True
             if not fresh:
+                if pruned:
+                    self._finalize_journal(list(self._ducked.values()))
                 return True
 
             # Journal FIRST (original + target + identity), then touch any volume.
@@ -748,7 +764,7 @@ class StreamDucker:
                     continue
                 self._ducked[rec.identity.index] = rec
             if failed:
-                write_journal(self._journal_path, list(self._ducked.values()))
+                self._finalize_journal(list(self._ducked.values()))
             return True
 
     def _expire_locked(self) -> None:
@@ -794,7 +810,7 @@ class StreamDucker:
             return False  # could not even list streams: keep everything for a later retry
         self._ducked = {rec.identity.index: rec for rec in remaining}
         self._finalize_journal(remaining)
-        return not remaining
+        return not remaining and not journal_exists(self._journal_path)
 
     def _finalize_journal(self, remaining: Sequence[DuckRecord]) -> None:
         try:
@@ -812,6 +828,8 @@ class StreamDucker:
             try:
                 current = self._list_streams()
                 break
+            except DuckingUnavailableError:
+                raise
             except DuckingError as exc:
                 self._report_error(exc)
                 if attempt == 0:
@@ -830,6 +848,8 @@ class StreamDucker:
                 continue  # the user changed the volume meanwhile: leave it alone
             try:
                 self._set_volume(rec.identity.index, rec.original)
+            except DuckingUnavailableError:
+                raise
             except DuckingError as exc:
                 self._report_error(exc)
                 retry.append(rec)
@@ -840,27 +860,31 @@ class StreamDucker:
     def recover_orphans(self) -> int:
         """Restore streams from a journal left by a crashed/killed daemon, then delete it.
 
-        Returns the number of journaled streams that were examined (0 when there was no journal).
-        Never raises; problems are reported through `on_error`/`last_error`.
+        Returns the number of journaled streams that were resolved (0 when there was no journal,
+        it was corrupt/unsafe, or `pactl` was unavailable). Never raises; problems are reported
+        through `on_error`/`last_error`.
         """
         with self._lock:
             try:
-                return self._recover_orphans_count_locked()
+                recovered, _complete = self._recover_orphans_result_locked()
+                return recovered
             except Exception as exc:
                 self._report_error(exc)
                 return 0
 
     def _recover_orphans_locked(self) -> bool:
         try:
-            self._recover_orphans_count_locked()
+            _recovered, complete = self._recover_orphans_result_locked()
+            return complete
+        except DuckingUnavailableError:
+            raise
         except DuckingError as exc:
             self._report_error(exc)
             return False
-        return True
 
-    def _recover_orphans_count_locked(self) -> int:
+    def _recover_orphans_result_locked(self) -> tuple[int, bool]:
         if not journal_exists(self._journal_path):
-            return 0
+            return (0, True)
         try:
             records = read_journal(self._journal_path)
         except DuckingError as exc:
@@ -870,13 +894,15 @@ class StreamDucker:
                 delete_journal(self._journal_path)
             except DuckingError as del_exc:
                 self._report_error(del_exc)
-            return 0
+            return (0, False)
         if not records:
             self._finalize_journal([])
-            return 0
+            return (0, not journal_exists(self._journal_path))
         remaining = self._restore_records(records)
         if remaining is None:
-            return len(records)  # pactl unavailable: keep the journal for the next attempt
+            return (0, False)  # pactl unavailable: keep the journal for the next attempt
         self._ducked = {rec.identity.index: rec for rec in remaining}
         self._finalize_journal(remaining)
-        return len(records)
+        recovered = len(records) - len(remaining)
+        complete = not remaining and not journal_exists(self._journal_path)
+        return (recovered, complete)

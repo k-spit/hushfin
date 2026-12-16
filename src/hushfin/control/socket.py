@@ -183,8 +183,8 @@ class ControlSocketServer:
         finally:
             probe.close()
 
-    def start(self) -> None:
-        """Bind socket (`0600`), start selector thread, and optionally register SIGUSR1."""
+    def bind(self) -> None:
+        """Validate and bind the control socket (`0600`) without starting the accept loop yet."""
         if self._sock is not None:
             return
         self._prepare_socket_path()
@@ -208,19 +208,30 @@ class ControlSocketServer:
             os.chmod(self._socket_path, stat.S_IRUSR | stat.S_IWUSR)
             sock.listen(16)
             sock.setblocking(False)
-        except OSError:
+        except OSError as exc:
             sock.close()
             if self._bound_socket:
                 self._socket_path.unlink(missing_ok=True)
                 self._bound_socket = False
             os.close(r_fd)
             os.close(w_fd)
+            if exc.errno == errno.EADDRINUSE:
+                raise ControlSocketInUseError(
+                    f"Active Hushfin control server already listening on {self._socket_path}."
+                ) from exc
             raise
 
         self._sig_pipe_r = r_fd
         self._sig_pipe_w = w_fd
         self._sock = sock
         self._stop_event.clear()
+
+    def start(self) -> None:
+        """Bind socket (`0600`), start selector thread, and optionally register SIGUSR1."""
+        if self._thread is not None:
+            return
+        if self._sock is None:
+            self.bind()
 
         if self._install_sigusr1 and threading.current_thread() is threading.main_thread():
             self._prev_sigusr1 = signal.getsignal(signal.SIGUSR1)

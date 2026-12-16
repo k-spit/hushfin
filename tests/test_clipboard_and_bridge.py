@@ -31,6 +31,7 @@ from hushfin.orca.bridge import (
     OrcaVoiceBridge,
     _extract_reply_from_check_result,
     _is_reply_subject,
+    _is_reply_to_prompt,
     cap_spoken_text,
     clean_for_speech,
     disabled_bridge_message,
@@ -2013,3 +2014,90 @@ def test_audit_logs_the_nonce_and_nothing_more_about_correlation(tmp_path: Path)
     payload = events[-1]["payload"]
     assert payload["nonce"] == h.nonces[-1]
     assert "subject" not in payload
+
+
+def test_is_reply_to_prompt_enforces_exact_subject_contract_and_rejects_near_matches(
+    tmp_path: Path,
+) -> None:
+    """Only `Re: Hushfin voice prompt [<nonce>]` (case-insensitive, trimmed) matches."""
+    valid_subjects = [
+        f"Re: Hushfin voice prompt [{NONCE}]",
+        f"re: hushfin VOICE prompt [{NONCE}]",
+        f"  RE:   Hushfin voice prompt [{NONCE.upper()}]  ",
+        f"Re:Hushfin voice prompt [{NONCE}]",
+        f"\tre:\tHushfin voice prompt [{NONCE}]\n",
+    ]
+    for subj in valid_subjects:
+        assert _is_reply_to_prompt(subj, NONCE), f"expected valid subject to match: {subj!r}"
+        assert (
+            _extract_reply_from_check_result(
+                {"messages": [_msg("ok", "status", NEXUS_SESSION, subj, "Matched.")]},
+                bot_name="NEXUS",
+                own_handle=OWN_HANDLE,
+                nonce=NONCE,
+            )
+            == "Matched."
+        )
+
+    near_matches = [
+        f"Re: Unrelated topic [{NONCE}]",
+        f"Re: commit {NONCE} failed",
+        f"Re: {NONCE}",
+        f"Re: Hushfin voice prompt {NONCE}",
+        f"Re: Hushfin voice prompt ({NONCE})",
+        f"Re: Hushfin voice prompt [[{NONCE}]]",
+        f"Re: Hushfin voice prompt [{NONCE}ff]",
+        f"Re: Hushfin voice prompt [ff{NONCE}]",
+        f"Re: Hushfin voice prompt [{NONCE}] extra",
+        f"Re: Re: Hushfin voice prompt [{NONCE}]",
+        f"Re: Fwd: Hushfin voice prompt [{NONCE}]",
+        f"Fwd: Re: Hushfin voice prompt [{NONCE}]",
+        f"Re: Not Hushfin voice prompt [{NONCE}]",
+        f"Re: Hushfin voice prompt[{NONCE}]",
+        f"Re: Hushfin voice prompt [ {NONCE} ]",
+        f"Hushfin voice prompt [{NONCE}]",
+        "Re: Hushfin voice prompt []",
+        "Re: Hushfin voice prompt",
+        "Re: Hushfin voice prompt [deadbeef]",
+    ]
+    for subj in near_matches:
+        assert not _is_reply_to_prompt(subj, NONCE), f"near-match must be rejected: {subj!r}"
+    assert not _is_reply_to_prompt(REPLY_SUBJECT, "")
+    assert not _is_reply_to_prompt(REPLY_SUBJECT, "   ")
+
+    # None of the near-matches are selected by _extract_reply_from_check_result.
+    near_batch = {
+        "messages": [
+            _msg(f"nm_{idx}", "status", NEXUS_SESSION, subj, f"Near-match {idx}")
+            for idx, subj in enumerate(near_matches)
+        ]
+    }
+    assert (
+        _extract_reply_from_check_result(
+            near_batch, bot_name="NEXUS", own_handle=OWN_HANDLE, nonce=NONCE
+        )
+        is None
+    )
+
+    # End-to-end: a mailbox containing only near-match subjects times out instead of speaking them.
+    h = _BridgeHarness(tmp_path, FakeOrcaTerminals(), reply_timeout_s=1.0)
+    h.check_payload = _wait_result()
+    h.wait_queue = [
+        _wait_result(
+            _msg("n1", "status", NEXUS_SESSION, f"Re: Unrelated topic [{NONCE}]", "Wrong 1."),
+            _msg("n2", "status", NEXUS_SESSION, f"Re: Hushfin voice prompt {NONCE}", "Wrong 2."),
+            _msg(
+                "n3", "status", NEXUS_SESSION, f"Re: Hushfin voice prompt [{NONCE}ff]", "Wrong 3."
+            ),
+            _msg(
+                "n4",
+                "status",
+                NEXUS_SESSION,
+                f"Re: Re: Hushfin voice prompt [{NONCE}]",
+                "Wrong 4.",
+            ),
+        )
+    ]
+    with pytest.raises(OrcaBridgeTimeoutError, match="No reply message"):
+        h.bridge.send_prompt("Hello?")
+    assert h.wait_queue == []

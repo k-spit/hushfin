@@ -509,11 +509,14 @@ def _is_reply_subject(subject: str) -> bool:
 
 
 def _is_reply_to_prompt(subject: str, nonce: str) -> bool:
-    """True only for `Re: ...` subjects that carry this prompt's exact nonce."""
-    if not nonce:
+    """True only for `Re: Hushfin voice prompt [<nonce>]` (case-insensitive, trimmed)."""
+    clean_nonce = nonce.strip().lower()
+    if not clean_nonce:
         return False
     subj = subject.strip().lower()
-    return subj.startswith("re:") and nonce.lower() in subj
+    if not subj.startswith("re:"):
+        return False
+    return subj[3:].strip() == prompt_subject(clean_nonce).lower()
 
 
 def _collect_check_entries(result: dict[str, Any]) -> list[Any]:
@@ -575,10 +578,10 @@ def _extract_reply_from_check_result(
     """Select the reply to THIS prompt from `orchestration check --wait --json` output.
 
     `orchestration reply --id <msg>` always answers with subject `Re: <original subject>`, and
-    every prompt is sent with a unique subject carrying `nonce`. Therefore only a message whose
-    subject starts with `Re:` (case-insensitive) and contains the exact nonce is an answer; there
-    is deliberately no fallback to other messages, so a missing reply ends in the normal timeout
-    error and never in a wrong spoken answer.
+    every prompt is sent with a unique subject `Hushfin voice prompt [<nonce>]`. Therefore only a
+    message whose subject matches `Re: Hushfin voice prompt [<nonce>]` (case-insensitive, trimmed)
+    is an answer; there is deliberately no fallback to other messages, so a missing reply ends in
+    the normal timeout error and never in a wrong spoken answer.
 
     Excluded: our own terminal's messages and ids in `ignore_ids` (already drained/delivered).
     The newest matching message wins; a sender matching `bot_name` is only a tie-breaker between

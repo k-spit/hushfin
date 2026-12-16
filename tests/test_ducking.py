@@ -846,11 +846,11 @@ def test_orphan_recovery_keeps_journal_when_pactl_is_down(tmp_path: Path) -> Non
     _leftover_journal(tmp_path, pactl)
     pactl.list_error = "down"
     fresh = _make(tmp_path, pactl)
-    fresh.recover_orphans()
+    assert fresh.recover_orphans() == 0
     assert _journal(tmp_path).exists()
     assert pactl.streams[10].volumes == [9830, 9830]
     pactl.list_error = None
-    fresh.recover_orphans()
+    assert fresh.recover_orphans() == 1
     assert pactl.streams[10].volumes == [65536, 65536]
     assert not _journal(tmp_path).exists()
 
@@ -916,4 +916,216 @@ def test_begin_recovers_leftover_journal_before_ducking(tmp_path: Path) -> None:
     assert _wait_for(lambda: _restored_then_reducked())
     fresh.restore()
     assert pactl.streams[10].volumes == [65536, 65536]
+    assert not _journal(tmp_path).exists()
+
+
+def test_unrecovered_orphan_journal_survives_pactl_outage_across_startup_begin_and_ticks(
+    tmp_path: Path,
+) -> None:
+    """Blocker 1: transient pactl outage never clobbers orphan journal or double-ducks."""
+    pactl = FakePactl(
+        [
+            FakeStream(10, [65536, 32768], serial="900"),
+            FakeStream(11, [50000, 50000], binary="mpv", pid=MPV_PID, client="95", serial="901"),
+        ]
+    )
+    _leftover_journal(tmp_path, pactl)
+    assert pactl.streams[10].volumes == [9830, 4915]
+    assert pactl.streams[11].volumes == [7500, 7500]
+    # Another stream starts while the previous daemon is dead.
+    pactl.streams[12] = FakeStream(12, [40000, 40000], binary="vlc", pid=MPV_PID + 1, client="96")
+
+    pactl.list_error = "Connection refused"
+    errors: list[str] = []
+    fresh = _make(tmp_path, pactl, on_error=errors.append)
+
+    # Startup recovery fails: returns 0 and preserves exact original volumes in the journal.
+    assert fresh.recover_orphans() == 0
+    journal_before = read_journal(_journal(tmp_path))
+    assert journal_before is not None
+    assert {r.identity.index: r.original for r in journal_before} == {
+        10: (65536, 32768),
+        11: (50000, 50000),
+    }
+
+    # Session starts while pactl is still unavailable: multiple ticks keep retrying without
+    # modifying audio streams or overwriting the journal.
+    sets_before = len(pactl.set_calls())
+    assert fresh.begin() is True
+    assert fresh.poll_once() is True
+    assert fresh.poll_once() is True
+    assert fresh.active is True
+    assert len(pactl.set_calls()) == sets_before
+    assert pactl.streams[10].volumes == [9830, 4915]
+    assert pactl.streams[11].volumes == [7500, 7500]
+    assert pactl.streams[12].volumes == [40000, 40000]
+    assert read_journal(_journal(tmp_path)) == journal_before
+
+    # pactl recovers: next tick recovers orphans FIRST, then snapshots true originals and ducks.
+    pactl.list_error = None
+    assert fresh.poll_once() is True
+    assert pactl.streams[10].volumes == [9830, 4915]
+    assert pactl.streams[11].volumes == [7500, 7500]
+    assert pactl.streams[12].volumes == [6000, 6000]
+
+    # Verify ordering: original volumes restored BEFORE any new ducking set-volume calls.
+    new_sets = [c[2:] for c in pactl.set_calls()[sets_before:]]
+    assert new_sets[:2] == [["10", "65536", "32768"], ["11", "50000", "50000"]]
+    assert new_sets[2:] == [
+        ["10", "9830", "4915"],
+        ["11", "7500", "7500"],
+        ["12", "6000", "6000"],
+    ]
+
+    # Journal holds true original volumes, never already-ducked or double-ducked levels.
+    journal_active = read_journal(_journal(tmp_path))
+    assert journal_active is not None
+    assert {r.identity.index: r.original for r in journal_active} == {
+        10: (65536, 32768),
+        11: (50000, 50000),
+        12: (40000, 40000),
+    }
+
+    assert fresh.restore() is True
+    assert pactl.streams[10].volumes == [65536, 32768]
+    assert pactl.streams[11].volumes == [50000, 50000]
+    assert pactl.streams[12].volumes == [40000, 40000]
+    assert not _journal(tmp_path).exists()
+    assert errors
+
+
+def test_partial_orphan_restoration_preserves_remaining_journal_and_retries_across_ticks(
+    tmp_path: Path,
+) -> None:
+    """Partial orphan recovery keeps remaining entries intact and defers new ducking until done."""
+    pactl = FakePactl(
+        [
+            FakeStream(10, [65536, 32768], serial="900"),
+            FakeStream(11, [50000, 50000], binary="mpv", pid=MPV_PID, client="95", serial="901"),
+        ]
+    )
+    _leftover_journal(tmp_path, pactl)
+    pactl.streams[12] = FakeStream(12, [40000, 40000], binary="vlc", pid=MPV_PID + 1, client="96")
+
+    # Stream 10 can restore, stream 11 fails set-sink-input-volume.
+    pactl.fail_set_for = {11}
+    fresh = _make(tmp_path, pactl)
+    assert fresh.recover_orphans() == 1
+    assert pactl.streams[10].volumes == [65536, 32768]
+    assert pactl.streams[11].volumes == [7500, 7500]
+    assert pactl.streams[12].volumes == [40000, 40000]
+    remaining_journal = read_journal(_journal(tmp_path))
+    assert remaining_journal is not None
+    assert [(r.identity.index, r.original, r.target) for r in remaining_journal] == [
+        (11, (50000, 50000), (7500, 7500))
+    ]
+
+    # Begin session while stream 11 still cannot restore: poll ticks keep retrying recovery
+    # without ducking streams 10 or 12 or overwriting stream 11's original volume.
+    assert fresh.begin() is True
+    assert fresh.poll_once() is True
+    assert fresh.poll_once() is True
+    assert fresh.active is True
+    assert pactl.streams[10].volumes == [65536, 32768]
+    assert pactl.streams[11].volumes == [7500, 7500]
+    assert pactl.streams[12].volumes == [40000, 40000]
+    assert read_journal(_journal(tmp_path)) == remaining_journal
+
+    # Transient list outage mid-retry also preserves remaining state cleanly.
+    pactl.list_error = "transient outage"
+    assert fresh.poll_once() is True
+    assert read_journal(_journal(tmp_path)) == remaining_journal
+    pactl.list_error = None
+
+    # Stream 11 becomes restorable: next tick restores 11 to exact original first, then ducks all.
+    sets_before_recovery = len(pactl.set_calls())
+    pactl.fail_set_for = set()
+    assert fresh.poll_once() is True
+    new_sets = [c[2:] for c in pactl.set_calls()[sets_before_recovery:]]
+    assert new_sets[0] == ["11", "50000", "50000"]
+    assert new_sets[1:] == [
+        ["10", "9830", "4915"],
+        ["11", "7500", "7500"],
+        ["12", "6000", "6000"],
+    ]
+    assert pactl.streams[10].volumes == [9830, 4915]
+    assert pactl.streams[11].volumes == [7500, 7500]
+    assert pactl.streams[12].volumes == [6000, 6000]
+
+    assert fresh.restore() is True
+    assert pactl.streams[10].volumes == [65536, 32768]
+    assert pactl.streams[11].volumes == [50000, 50000]
+    assert pactl.streams[12].volumes == [40000, 40000]
+    assert not _journal(tmp_path).exists()
+
+
+def test_recovery_and_restore_report_false_when_orphan_recovery_is_incomplete(
+    tmp_path: Path,
+) -> None:
+    """restore() and internal orphan recovery return False on outage or partial failure."""
+    pactl = FakePactl(
+        [
+            FakeStream(10, [65536, 32768], serial="900"),
+            FakeStream(11, [50000, 50000], binary="mpv", pid=MPV_PID, client="95", serial="901"),
+        ]
+    )
+    _leftover_journal(tmp_path, pactl)
+
+    # Full outage: recover_orphans returns 0 and restore returns False while preserving journal.
+    pactl.list_error = "down"
+    fresh = _make(tmp_path, pactl)
+    assert fresh.recover_orphans() == 0
+    assert fresh.restore() is False
+    assert _journal(tmp_path).exists()
+    assert pactl.streams[10].volumes == [9830, 4915]
+    assert pactl.streams[11].volumes == [7500, 7500]
+
+    # Partial failure: stream 10 restores, 11 fails -> restore returns False, journal keeps 11.
+    pactl.list_error = None
+    pactl.fail_set_for = {11}
+    assert fresh.restore() is False
+    assert pactl.streams[10].volumes == [65536, 32768]
+    assert pactl.streams[11].volumes == [7500, 7500]
+    remaining = read_journal(_journal(tmp_path))
+    assert remaining is not None and [r.identity.index for r in remaining] == [11]
+
+    # Once stream 11 recovers, restore() returns True and cleans up the journal.
+    pactl.fail_set_for = set()
+    assert fresh.restore() is True
+    assert pactl.streams[11].volumes == [50000, 50000]
+    assert not _journal(tmp_path).exists()
+
+
+def test_poller_thread_retries_orphan_recovery_across_ticks_then_ducks_and_restores(
+    tmp_path: Path,
+) -> None:
+    """Real poller thread retries while pactl is down, then recovers, ducks, and restores."""
+    pactl = FakePactl([FakeStream(10, [65536, 32768], serial="900")])
+    _leftover_journal(tmp_path, pactl)
+    assert pactl.streams[10].volumes == [9830, 4915]
+
+    pactl.list_error = "temporary pulse outage"
+    fresh = _make(tmp_path, pactl, poll_interval_s=0.01)
+    fresh._start_thread = True
+    assert fresh.begin() is True
+
+    # Wait for multiple failed recovery poll attempts (each failed attempt calls list twice).
+    assert _wait_for(lambda: len(pactl.calls) >= 6, timeout=3.0)
+    assert fresh.active is True
+    assert pactl.streams[10].volumes == [9830, 4915]
+    journal_during = read_journal(_journal(tmp_path))
+    assert journal_during is not None and journal_during[0].original == (65536, 32768)
+
+    # Bring pactl back while the poller thread is still running.
+    sets_before = len(pactl.set_calls())
+    pactl.list_error = None
+
+    def _recovered_and_ducked() -> bool:
+        new_sets = [c[2:] for c in pactl.set_calls()[sets_before:]]
+        return new_sets[:2] == [["10", "65536", "32768"], ["10", "9830", "4915"]]
+
+    assert _wait_for(_recovered_and_ducked, timeout=3.0)
+    assert fresh.active is True
+    assert fresh.restore() is True
+    assert pactl.streams[10].volumes == [65536, 32768]
     assert not _journal(tmp_path).exists()

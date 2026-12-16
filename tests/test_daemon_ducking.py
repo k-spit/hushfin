@@ -10,9 +10,10 @@ from typing import Any
 
 import pytest
 
-from hushfin.audio.ducking import DUCK_STATE_FILENAME, StreamDucker
+from hushfin.audio.ducking import DUCK_STATE_FILENAME, StreamDucker, read_journal
 from hushfin.cli import run_doctor
 from hushfin.config import HushfinConfig, load_config
+from hushfin.control.socket import ControlSocketInUseError, send_control_command
 from hushfin.daemon import DryRunOrcaReadAdapter, HushfinDaemon
 from hushfin.interfaces import DaemonState, LanguageCode, Transcript
 from hushfin.orca.bridge import BridgeReply, OrcaBridgeCancelledError, OrcaBridgeError
@@ -791,4 +792,229 @@ def test_daemon_status_extra_reports_ducking_active(tmp_path: Path) -> None:
     daemon.handle_cancel()
     assert daemon.status_dict()["ducking_active"] is False
     assert isinstance(daemon.status_dict()["ducking_active"], bool)
+    daemon.shutdown()
+
+
+def test_dry_run_serve_forever_skips_orphan_recovery_and_preserves_journal_and_streams(
+    tmp_path: Path, short_sock_dir: Path
+) -> None:
+    """Blocker 2: --dry-run serve_forever must never run orphan recovery or touch audio."""
+    pactl = FakePactl([FakeStream(10, [65536, 32768], serial="900")])
+    crashed = _real_ducker(tmp_path, pactl, start_thread=False)
+    crashed.begin()
+    crashed.poll_once()
+    assert pactl.streams[10].volumes == [9830, 4915]
+    journal = tmp_path / "hushfin" / DUCK_STATE_FILENAME
+    assert journal.exists()
+    journal_bytes = journal.read_bytes()
+    calls_before = len(pactl.calls)
+
+    for duck_flag in (False, True):
+        build_calls = 0
+
+        def _spy_build_ducker() -> StreamDucker:
+            nonlocal build_calls
+            build_calls += 1
+            return _real_ducker(tmp_path, pactl, start_thread=False)
+
+        audit = AuditLogger(tmp_path / f"audit_dry_{int(duck_flag)}")
+        daemon = HushfinDaemon(
+            audio=_ControlledAudioIO(),
+            stt=MockStt(("What is NEXUS waiting on?",)),
+            tts=MockTts(),
+            orca_read=DryRunOrcaReadAdapter(),
+            audio_cues=False,
+            duck_other_apps=duck_flag,
+            duck_state_path=journal,
+            socket_path=short_sock_dir / f"dry_{int(duck_flag)}" / "c.sock",
+            install_sigusr1=False,
+            preload=False,
+            dry_run=True,
+            audit_logger=audit,
+        )
+        daemon._build_ducker = _spy_build_ducker  # type: ignore[method-assign]
+
+        stop = threading.Event()
+        result: list[int] = []
+
+        def _serve(
+            d: HushfinDaemon = daemon,
+            ev: threading.Event = stop,
+            out: list[int] = result,
+        ) -> None:
+            out.append(d.serve_forever(stop_event=ev))
+
+        t = threading.Thread(target=_serve)
+        t.start()
+        try:
+            assert _wait(lambda d=daemon: d._server is not None)
+            assert daemon.handle_toggle("dictate").ok is True
+            assert daemon.handle_cancel().ok is True
+        finally:
+            stop.set()
+            t.join(timeout=5.0)
+
+        assert result == [0]
+        assert build_calls == 0
+        assert len(pactl.calls) == calls_before
+        assert pactl.streams[10].volumes == [9830, 4915]
+        assert journal.exists()
+        assert journal.read_bytes() == journal_bytes
+        if audit.log_path.exists():
+            audit_text = audit.log_path.read_text(encoding="utf-8")
+            assert "daemon_ducking_orphan_recovery" not in audit_text
+
+
+def test_rejected_second_instance_cannot_touch_running_daemons_journal_and_regular_startup_recovers(
+    tmp_path: Path, short_sock_dir: Path
+) -> None:
+    """A rejected second daemon must not recover/delete the running daemon's active journal."""
+    sock_path = short_sock_dir / "dup" / "c.sock"
+    journal = tmp_path / "hushfin" / DUCK_STATE_FILENAME
+    pactl = FakePactl([FakeStream(10, [65536, 32768], serial="900")])
+
+    audio1 = _ControlledAudioIO()
+    ducker1 = _real_ducker(tmp_path, pactl)
+    daemon1 = HushfinDaemon(
+        audio=audio1,
+        stt=MockStt(("hello world",)),
+        tts=MockTts(),
+        orca_read=DryRunOrcaReadAdapter(),
+        audio_cues=False,
+        duck_other_apps=True,
+        ducker=ducker1,
+        duck_state_path=journal,
+        socket_path=sock_path,
+        install_sigusr1=False,
+        preload=False,
+    )
+
+    stop1 = threading.Event()
+    res1: list[int] = []
+    t1 = threading.Thread(target=lambda: res1.append(daemon1.serve_forever(stop_event=stop1)))
+    t1.start()
+    try:
+        assert _wait(lambda: daemon1._server is not None)
+        assert daemon1.handle_toggle("dictate").ok is True
+        assert audio1.capture_started.wait(timeout=1.0)
+        assert _wait(lambda: pactl.streams[10].volumes == [9830, 4915])
+        assert journal.exists()
+        journal_snapshot = journal.read_bytes()
+
+        # Second instance (both with duck_other_apps=False and True) on the same socket path
+        # must fail with ControlSocketInUseError without invoking pactl or touching the journal.
+        for duck_flag in (False, True):
+            pactl_second = FakePactl([FakeStream(10, [9830, 4915], serial="900")])
+            ducker_second = (
+                _real_ducker(tmp_path, pactl_second, start_thread=False) if duck_flag else None
+            )
+            daemon2 = HushfinDaemon(
+                audio=_ControlledAudioIO(),
+                stt=MockStt(("x",)),
+                tts=MockTts(),
+                audio_cues=False,
+                duck_other_apps=duck_flag,
+                ducker=ducker_second,
+                duck_state_path=journal,
+                socket_path=sock_path,
+                install_sigusr1=False,
+                preload=False,
+            )
+            daemon2._build_ducker = lambda p=pactl_second: _real_ducker(  # type: ignore[method-assign,misc]
+                tmp_path, p, start_thread=False
+            )
+            with pytest.raises(ControlSocketInUseError):
+                daemon2.serve_forever(stop_event=threading.Event())
+            # Even calling shutdown() after rejection must never touch daemon 1's journal.
+            daemon2.shutdown()
+            assert pactl_second.calls == []
+            assert journal.exists()
+            assert journal.read_bytes() == journal_snapshot
+            assert pactl.streams[10].volumes == [9830, 4915]
+            assert send_control_command(sock_path, "PING").ok is True
+
+        # Daemon 1 finishes cleanly and restores the exact original volume.
+        assert daemon1.handle_toggle("dictate").ok is True
+        assert daemon1.wait_for_idle(timeout=3.0) is True
+        assert pactl.streams[10].volumes == [65536, 32768]
+        assert not journal.exists()
+    finally:
+        stop1.set()
+        t1.join(timeout=5.0)
+    assert res1 == [0]
+
+    # Verify regular startup still recovers a genuine crash-leftover journal once no daemon holds
+    # the control socket.
+    crashed = _real_ducker(tmp_path, pactl, start_thread=False)
+    crashed.begin()
+    crashed.poll_once()
+    assert pactl.streams[10].volumes == [9830, 4915]
+    assert journal.exists()
+
+    daemon3 = HushfinDaemon(
+        audio=_ControlledAudioIO(),
+        stt=MockStt(("x",)),
+        tts=MockTts(),
+        audio_cues=False,
+        duck_other_apps=False,
+        duck_state_path=journal,
+        socket_path=sock_path,
+        install_sigusr1=False,
+        preload=False,
+    )
+    daemon3._build_ducker = lambda: _real_ducker(tmp_path, pactl, start_thread=False)  # type: ignore[method-assign]
+    stop3 = threading.Event()
+    stop3.set()
+    assert daemon3.serve_forever(stop_event=stop3) == 0
+    assert pactl.streams[10].volumes == [65536, 32768]
+    assert not journal.exists()
+
+
+def test_daemon_capture_continues_while_orphan_recovery_retries_then_recovers_ducks_and_restores(
+    tmp_path: Path,
+) -> None:
+    """Incomplete orphan recovery retries in the background without interrupting daemon capture."""
+    pactl = FakePactl([FakeStream(10, [65536, 32768], serial="900")])
+    crashed = _real_ducker(tmp_path, pactl, start_thread=False)
+    crashed.begin()
+    crashed.poll_once()
+    journal = tmp_path / "hushfin" / DUCK_STATE_FILENAME
+    assert pactl.streams[10].volumes == [9830, 4915]
+    assert journal.exists()
+
+    pactl.list_error = "pulse temporarily unavailable"
+    ducker = _real_ducker(tmp_path, pactl)
+    audio = _ControlledAudioIO()
+    daemon = _daemon(tmp_path, ducker=ducker, audio=audio, stt=MockStt(("hello world",)))
+
+    # Startup recovery fails open and preserves the journal.
+    daemon._recover_ducking_orphans()
+    assert journal.exists()
+    assert pactl.streams[10].volumes == [9830, 4915]
+
+    # Toggle capture starts cleanly while pactl is still down and poller keeps retrying.
+    assert daemon.handle_toggle("dictate").ok is True
+    assert audio.capture_started.wait(timeout=1.0)
+    assert daemon.state is DaemonState.LISTENING_DICTATE
+    assert _wait(lambda: len(pactl.calls) >= 6, timeout=3.0)
+    assert ducker.active is True
+    assert daemon.state is DaemonState.LISTENING_DICTATE
+    assert pactl.streams[10].volumes == [9830, 4915]
+    mid_journal = read_journal(journal)
+    assert mid_journal is not None and mid_journal[0].original == (65536, 32768)
+
+    # pactl recovers mid-capture: poller restores exact original first, then ducks cleanly.
+    sets_before = len(pactl.set_calls())
+    pactl.list_error = None
+    assert _wait(
+        lambda: [c[2:] for c in pactl.set_calls()[sets_before:]][:2]
+        == [["10", "65536", "32768"], ["10", "9830", "4915"]],
+        timeout=3.0,
+    )
+
+    # Stopping capture restores the exact original volume and clears the journal.
+    assert daemon.handle_toggle("dictate").ok is True
+    assert daemon.wait_for_idle(timeout=3.0) is True
+    assert pactl.streams[10].volumes == [65536, 32768]
+    assert not journal.exists()
     daemon.shutdown()

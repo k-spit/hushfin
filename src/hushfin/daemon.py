@@ -304,7 +304,7 @@ class HushfinDaemon:
     def _begin_ducking(self, gen: int) -> None:
         """Duck other apps for turn `gen` unless a newer turn already superseded it."""
         ducker = self._ducker
-        if not self._duck_other_apps or ducker is None:
+        if self._dry_run or not self._duck_other_apps or ducker is None:
             return
         try:
             with self._duck_lock:
@@ -324,12 +324,14 @@ class HushfinDaemon:
         started; `max_gen=None` forces a restore (shutdown).
         """
         ducker = self._ducker
-        if ducker is None:
+        if self._dry_run or ducker is None:
             return
         try:
             with self._duck_lock:
                 owner = self._duck_owner_gen
                 if max_gen is not None and owner is not None and owner > max_gen:
+                    return
+                if owner is None and not ducker.active and not ducker.ducked_indices():
                     return
                 self._duck_owner_gen = None
                 ducker.restore()
@@ -338,6 +340,8 @@ class HushfinDaemon:
 
     def _recover_ducking_orphans(self) -> None:
         """Restore volumes left ducked by a crashed daemon (journal), before serving."""
+        if self._dry_run:
+            return
         try:
             ducker = self._ducker
             if ducker is None:
@@ -901,11 +905,10 @@ class HushfinDaemon:
                 },
             )
 
-    def start_server(self) -> ControlSocketServer:
-        """Start the local `SO_PEERCRED` control socket server wired to this daemon."""
+    def _create_server(self) -> ControlSocketServer:
         if self._socket_path is None:
             raise ValueError("HushfinDaemon requires `socket_path` to start its control server.")
-        server = ControlSocketServer(
+        return ControlSocketServer(
             self._socket_path,
             on_stop=self.handle_stop,
             on_status=self.status_dict,
@@ -913,6 +916,10 @@ class HushfinDaemon:
             on_cancel=self.handle_cancel,
             install_sigusr1=self._install_sigusr1,
         )
+
+    def start_server(self) -> ControlSocketServer:
+        """Start the local `SO_PEERCRED` control socket server wired to this daemon."""
+        server = self._create_server()
         server.start()
         self._server = server
         return server
@@ -934,34 +941,41 @@ class HushfinDaemon:
         self.wait_for_idle(timeout=1.0)
 
     def serve_forever(self, *, stop_event: threading.Event | None = None) -> int:
-        """Preload models, bind control socket, and serve until SIGINT/SIGTERM or stop_event."""
+        """Bind control socket, recover orphans, preload models, and serve until shutdown."""
         shutdown_ev = stop_event if stop_event is not None else threading.Event()
 
-        # Before serving (and before slow model preloading): undo ducking a crash left behind.
-        self._recover_ducking_orphans()
-        self.preload_models()
-        self.start_server()
+        # Claim exclusive control-socket ownership first so a rejected second instance cannot
+        # touch a running daemon's ducking journal or waste time preloading models.
+        server = self._create_server()
+        server.bind()
 
         installed_signals = False
         prev_sigint: Any = None
         prev_sigterm: Any = None
-
-        def _handle_shutdown_signal(_signum: int, _frame: Any) -> None:
-            shutdown_ev.set()
-
-        if threading.current_thread() is threading.main_thread():
-            prev_sigint = signal.getsignal(signal.SIGINT)
-            prev_sigterm = signal.getsignal(signal.SIGTERM)
-            signal.signal(signal.SIGINT, _handle_shutdown_signal)
-            signal.signal(signal.SIGTERM, _handle_shutdown_signal)
-            installed_signals = True
-
         try:
+            # Before serving (and before slow model preloading): undo ducking a crash left behind.
+            self._recover_ducking_orphans()
+            self.preload_models()
+            server.start()
+            self._server = server
+
+            def _handle_shutdown_signal(_signum: int, _frame: Any) -> None:
+                shutdown_ev.set()
+
+            if threading.current_thread() is threading.main_thread():
+                prev_sigint = signal.getsignal(signal.SIGINT)
+                prev_sigterm = signal.getsignal(signal.SIGTERM)
+                signal.signal(signal.SIGINT, _handle_shutdown_signal)
+                signal.signal(signal.SIGTERM, _handle_shutdown_signal)
+                installed_signals = True
+
             while not shutdown_ev.is_set():
                 shutdown_ev.wait(timeout=0.2)
         finally:
             if installed_signals and threading.current_thread() is threading.main_thread():
                 signal.signal(signal.SIGINT, prev_sigint)
                 signal.signal(signal.SIGTERM, prev_sigterm)
+            if self._server is None:
+                server.close()
             self.shutdown()
         return 0
