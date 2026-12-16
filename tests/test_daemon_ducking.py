@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+import subprocess
 import threading
 import time
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -15,11 +17,17 @@ from hushfin.cli import run_doctor
 from hushfin.config import HushfinConfig, load_config
 from hushfin.control.socket import ControlSocketInUseError, send_control_command
 from hushfin.daemon import DryRunOrcaReadAdapter, HushfinDaemon
-from hushfin.interfaces import DaemonState, LanguageCode, Transcript
-from hushfin.orca.bridge import BridgeReply, OrcaBridgeCancelledError, OrcaBridgeError
+from hushfin.interfaces import DaemonState, LanguageCode, PcmChunk, Transcript
+from hushfin.orca.bridge import (
+    BridgeReply,
+    OrcaBridgeCancelledError,
+    OrcaBridgeError,
+    OrcaBridgeTimeoutError,
+)
 from hushfin.security.audit import AuditLogger
 from hushfin.voice.stt import MockStt
 from hushfin.voice.tts import MockTts
+from test_clipboard_and_bridge import FakeOrcaTerminals, _BridgeHarness, _err
 from test_daemon_and_ctl import _BlockingBridge, _ControlledAudioIO
 from test_ducking import FakePactl, FakeStream
 
@@ -257,11 +265,11 @@ def test_dictate_restores_on_cancel_and_on_capture_error(tmp_path: Path) -> None
 
 
 # ---------------------------------------------------------------------------
-# NEXUS: ducked through PROCESSING and SPEAKING, restored when the turn ends
+# NEXUS: ducked during capture (until prompt accepted) and audible reply only
 # ---------------------------------------------------------------------------
 
 
-def test_nexus_stays_ducked_through_processing_and_speaking_then_restores(
+def test_nexus_ducks_capture_and_audible_reply_only(
     tmp_path: Path,
 ) -> None:
     log = EventLog()
@@ -279,23 +287,31 @@ def test_nexus_stays_ducked_through_processing_and_speaking_then_restores(
     assert daemon.handle_toggle("nexus").ok is True  # stop listening -> PROCESSING
     assert audio.tts_play_started.wait(timeout=2.0)
     assert daemon.state is DaemonState.SPEAKING
-    assert ducker.active is True, "must stay ducked while the reply is spoken"
+    assert ducker.active is True, "must be ducked while the reply is spoken"
     assert daemon.status_dict()["ducking_active"] is True
 
     assert daemon.wait_for_idle(timeout=5.0) is True
-    events = log.snapshot()
-    assert events[0] == "duck" and events[-1] == "restore"
-    assert events.index("stt") < events.index("play_start") < events.index("play_end")
-    assert events.index("play_end") < events.index("restore")
-    assert events.count("restore") == 1
+    assert log.snapshot() == [
+        "duck",
+        "stt",
+        "restore",
+        "duck",
+        "play_start",
+        "play_end",
+        "restore",
+    ]
+    assert daemon.status_dict()["ducking_active"] is False
     daemon.shutdown()
 
 
-def test_nexus_keeps_ducking_during_bridge_wait_and_restores_on_bridge_error(
+def test_nexus_keeps_ducking_during_send_and_restores_on_send_error(
     tmp_path: Path,
 ) -> None:
-    class _ErrorBridge(_BlockingBridge):
+    class _SendErrorBridge(_BlockingBridge):
+        """Fails before Orca accepts the prompt (never invokes `on_prompt_sent`)."""
+
         def send_prompt(self, prompt_text: str, **kwargs: Any) -> BridgeReply:
+            del prompt_text, kwargs
             self.entered.set()
             while not self.release.is_set():
                 time.sleep(0.005)
@@ -303,7 +319,7 @@ def test_nexus_keeps_ducking_during_bridge_wait_and_restores_on_bridge_error(
 
     log = EventLog()
     ducker = FakeDucker(tmp_path, log)
-    bridge = _ErrorBridge()
+    bridge = _SendErrorBridge()
     audio = _ControlledAudioIO()
     daemon = _daemon(tmp_path, ducker=ducker, audio=audio, bridge=bridge, stt=SpyStt(log, PROMPT))
     assert daemon.handle_toggle("nexus").ok is True
@@ -311,7 +327,7 @@ def test_nexus_keeps_ducking_during_bridge_wait_and_restores_on_bridge_error(
     assert daemon.handle_toggle("nexus").ok is True
     assert bridge.entered.wait(timeout=2.0)
     assert daemon.state is DaemonState.PROCESSING
-    assert ducker.active is True  # still ducked while waiting for NEXUS
+    assert ducker.active is True  # still ducked until Orca accepts the prompt
 
     bridge.release.set()
     assert daemon.wait_for_idle(timeout=3.0) is True
@@ -333,17 +349,38 @@ def test_nexus_restores_on_cancel_stop_and_barge_in_at_every_phase(tmp_path: Pat
     assert log.snapshot() == ["duck", "restore"]
     daemon.shutdown()
 
-    # PROCESSING (bridge wait) + STOP
+    # PROCESSING (pre-send, before Orca accepted prompt) + STOP -> releases capture ducking
     log = EventLog()
     ducker = FakeDucker(tmp_path, log)
-    bridge = _BlockingBridge()
+    bridge_presend = _BlockingBridge(emit_prompt_sent=False)
     audio = _ControlledAudioIO()
-    daemon = _daemon(tmp_path, ducker=ducker, audio=audio, bridge=bridge, stt=SpyStt(log, PROMPT))
+    daemon = _daemon(
+        tmp_path, ducker=ducker, audio=audio, bridge=bridge_presend, stt=SpyStt(log, PROMPT)
+    )
     daemon.handle_toggle("nexus")
     assert audio.capture_started.wait(timeout=1.0)
     daemon.handle_toggle("nexus")
-    assert bridge.entered.wait(timeout=2.0)
+    assert bridge_presend.entered.wait(timeout=2.0)
     assert ducker.active is True
+    daemon.handle_stop()
+    assert ducker.active is False
+    assert daemon.wait_for_idle(timeout=3.0) is True
+    assert log.snapshot() == ["duck", "stt", "restore"]
+    daemon.shutdown()
+
+    # PROCESSING (post-send, waiting for reply) -> already restored; STOP stays restored
+    log = EventLog()
+    ducker = FakeDucker(tmp_path, log)
+    bridge_postsend = _BlockingBridge(emit_prompt_sent=True)
+    audio = _ControlledAudioIO()
+    daemon = _daemon(
+        tmp_path, ducker=ducker, audio=audio, bridge=bridge_postsend, stt=SpyStt(log, PROMPT)
+    )
+    daemon.handle_toggle("nexus")
+    assert audio.capture_started.wait(timeout=1.0)
+    daemon.handle_toggle("nexus")
+    assert bridge_postsend.entered.wait(timeout=2.0)
+    assert ducker.active is False
     daemon.handle_stop()
     assert ducker.active is False
     assert daemon.wait_for_idle(timeout=3.0) is True
@@ -370,7 +407,8 @@ def test_nexus_restores_on_cancel_stop_and_barge_in_at_every_phase(tmp_path: Pat
     assert barge.detail == "interrupted"
     assert ducker.active is False
     assert daemon.wait_for_idle(timeout=3.0) is True
-    assert log.snapshot().count("restore") == 1
+    assert log.snapshot().count("duck") == 2
+    assert log.snapshot().count("restore") == 2
     daemon.shutdown()
 
 
@@ -1017,4 +1055,775 @@ def test_daemon_capture_continues_while_orphan_recovery_retries_then_recovers_du
     assert daemon.wait_for_idle(timeout=3.0) is True
     assert pactl.streams[10].volumes == [65536, 32768]
     assert not journal.exists()
+    daemon.shutdown()
+
+
+# ---------------------------------------------------------------------------
+# Two-phase NEXUS ducking: capture -> prompt-sent restore -> wait/TTS prep ->
+# fresh snapshot + audible reply duck -> restore
+# ---------------------------------------------------------------------------
+
+
+class _ControlledTts(MockTts):
+    """TTS double with controllable preparation gate, empty-chunk prefix, and errors."""
+
+    def __init__(
+        self,
+        *,
+        prep_started: threading.Event | None = None,
+        prep_release: threading.Event | None = None,
+        leading_empty_chunks: int = 0,
+        chunks_per_utterance: int = 3,
+        fail_before_first: Exception | None = None,
+        fail_after_first: Exception | None = None,
+        yield_nothing: bool = False,
+    ) -> None:
+        super().__init__(chunks_per_utterance=chunks_per_utterance)
+        self.prep_started = prep_started or threading.Event()
+        self.prep_release = prep_release
+        self.leading_empty_chunks = leading_empty_chunks
+        self.fail_before_first = fail_before_first
+        self.fail_after_first = fail_after_first
+        self.yield_nothing = yield_nothing
+
+    def synthesize_stream(
+        self,
+        text: str,
+        *,
+        cancel_event: threading.Event | None = None,
+    ) -> Iterator[PcmChunk]:
+        self.utterances.append(text)
+        self.prep_started.set()
+        if self.prep_release is not None:
+            while not self.prep_release.is_set():
+                if cancel_event is not None and cancel_event.is_set():
+                    return
+                self.prep_release.wait(timeout=0.01)
+        if cancel_event is not None and cancel_event.is_set():
+            return
+        if self.fail_before_first is not None:
+            raise self.fail_before_first
+        for _ in range(self.leading_empty_chunks):
+            yield PcmChunk(data=b"", sample_rate=self._sample_rate, channels=1, sample_width=2)
+        if self.yield_nothing:
+            return
+        for idx in range(self._chunks_per_utterance):
+            if cancel_event is not None and cancel_event.is_set():
+                return
+            if idx == 1 and self.fail_after_first is not None:
+                raise self.fail_after_first
+            yield PcmChunk(
+                data=bytes(self._chunk_bytes),
+                sample_rate=self._sample_rate,
+                channels=1,
+                sample_width=2,
+                text_segment=text if idx == 0 else "",
+            )
+
+
+class _VolumeCheckingAudio(_ControlledAudioIO):
+    """Records stream volumes observed at the exact moment audible TTS enters `play_stream`."""
+
+    def __init__(self, pactl: FakePactl, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self._pactl = pactl
+        self.volumes_at_play_start: list[dict[int, list[int]]] = []
+        self.play_calls = 0
+
+    def play_stream(
+        self,
+        chunks: Iterator[PcmChunk],
+        *,
+        cancel_event: threading.Event | None = None,
+    ) -> float:
+        self.play_calls += 1
+        with self._pactl.lock:
+            snap = {idx: list(s.volumes) for idx, s in self._pactl.streams.items()}
+        self.volumes_at_play_start.append(snap)
+        return super().play_stream(chunks, cancel_event=cancel_event)
+
+
+def test_nexus_two_phase_boundaries_delayed_reply_tts_prep_and_user_volume_change(
+    tmp_path: Path,
+) -> None:
+    """Real OrcaVoiceBridge + real StreamDucker: verify both boundaries and user baseline."""
+    pactl = FakePactl(
+        [
+            FakeStream(10, [65536, 32768], serial="900"),
+            FakeStream(11, [65536, 65536], binary="pw-play", pid=4242, app_name="pw-play"),
+        ]
+    )
+    ducker = _real_ducker(tmp_path, pactl)
+    journal = tmp_path / "hushfin" / DUCK_STATE_FILENAME
+
+    # Real OrcaVoiceBridge with gated `send` and gated `check --wait` (delayed reply).
+    h = _BridgeHarness(tmp_path, FakeOrcaTerminals())
+    send_entered = threading.Event()
+    send_release = threading.Event()
+    wait_entered = threading.Event()
+    wait_release = threading.Event()
+
+    def _gated_send(cmd: list[str]) -> subprocess.CompletedProcess[str] | None:
+        del cmd
+        send_entered.set()
+        send_release.wait(timeout=5.0)
+        return None
+
+    orig_popen = h._popen
+
+    def _gated_popen(cmd: list[str]) -> subprocess.Popen[str]:
+        wait_entered.set()
+        wait_release.wait(timeout=5.0)
+        return orig_popen(cmd)
+
+    h.send_hook = _gated_send
+    h.bridge._popen_factory = _gated_popen
+
+    tts_prep_started = threading.Event()
+    tts_prep_release = threading.Event()
+    tts = _ControlledTts(
+        prep_started=tts_prep_started,
+        prep_release=tts_prep_release,
+        leading_empty_chunks=2,
+    )
+    audio = _VolumeCheckingAudio(pactl, play_delay_s=0.05)
+    daemon = _daemon(
+        tmp_path,
+        ducker=ducker,
+        audio=audio,
+        bridge=h.bridge,
+        stt=MockStt((PROMPT,)),
+        tts=tts,
+    )
+
+    # Phase 1: Capture starts -> foreign stream 10 is ducked, own pw-play stream 11 untouched.
+    assert daemon.handle_toggle("nexus").ok is True
+    assert audio.capture_started.wait(timeout=1.0)
+    assert _wait(lambda: pactl.streams[10].volumes == [9830, 4915])
+    assert pactl.streams[11].volumes == [65536, 65536]
+
+    # Stop listening -> stays ducked while `orchestration send` is still in flight.
+    assert daemon.handle_toggle("nexus").ok is True
+    assert send_entered.wait(timeout=2.0)
+    assert ducker.active is True
+    assert pactl.streams[10].volumes == [9830, 4915]
+
+    # Orca accepts prompt -> capture ducking restores IMMEDIATELY before reply arrives!
+    send_release.set()
+    assert wait_entered.wait(timeout=2.0)
+    assert _wait(lambda: not ducker.active and pactl.streams[10].volumes == [65536, 32768])
+    assert not journal.exists()
+    assert daemon.state is DaemonState.PROCESSING
+    assert daemon.status_dict()["ducking_active"] is False
+
+    # While waiting for the delayed reply, the user changes stream 10's volume and opens stream 12.
+    pactl.streams[10].volumes = [40000, 20000]
+    pactl.streams[12] = FakeStream(
+        12, [50000, 50000], binary="spotify", pid=777, client="98", serial="902"
+    )
+
+    # Reply arrives -> TTS preparation runs while playback stays completely UNDUCKED.
+    wait_release.set()
+    assert tts_prep_started.wait(timeout=2.0)
+    assert ducker.active is False
+    assert daemon.state is DaemonState.PROCESSING
+    assert pactl.streams[10].volumes == [40000, 20000]
+    assert pactl.streams[12].volumes == [50000, 50000]
+    assert audio.play_calls == 0
+
+    # Release TTS prep -> fresh snapshot + duck applied BEFORE first audible PCM reaches playback!
+    tts_prep_release.set()
+    assert audio.tts_play_started.wait(timeout=2.0)
+    assert daemon.wait_for_idle(timeout=5.0) is True
+
+    # At the exact moment play_stream entered, streams were ALREADY ducked from the new baseline!
+    assert audio.play_calls == 1
+    assert audio.volumes_at_play_start[0][10] == [6000, 3000]
+    assert audio.volumes_at_play_start[0][12] == [7500, 7500]
+    assert audio.volumes_at_play_start[0][11] == [65536, 65536]  # self audio excluded
+
+    # After TTS finishes: restored to the user's between-phase volumes (NOT original 65536/32768)!
+    assert pactl.streams[10].volumes == [40000, 20000]
+    assert pactl.streams[12].volumes == [50000, 50000]
+    assert pactl.streams[11].volumes == [65536, 65536]
+    assert ducker.active is False
+    assert not journal.exists()
+
+    # Only sink-inputs were ever touched (master/sink/source/mute untouched).
+    for call in pactl.calls:
+        assert call[1:] in (
+            ["--format=json", "list", "sink-inputs"],
+            ["--format=json", "list", "clients"],
+        ) or (call[1] == "set-sink-input-volume")
+    daemon.shutdown()
+
+
+def test_nexus_attenuation_applied_before_first_audio_and_bounded_when_pactl_slow(
+    tmp_path: Path,
+) -> None:
+    # 1. Slow-ish pactl (~50ms): daemon waits so attenuation is applied BEFORE play_stream starts.
+    pactl = FakePactl([FakeStream(10, [65536, 32768], serial="900")])
+    pactl.on_set = lambda _idx, _vals: time.sleep(0.05)
+    ducker = _real_ducker(tmp_path / "normal", pactl)
+    audio = _VolumeCheckingAudio(pactl)
+    daemon = _daemon(
+        tmp_path / "normal",
+        ducker=ducker,
+        audio=audio,
+        stt=MockStt(("What is NEXUS waiting on?",)),
+        tts=MockTts(chunks_per_utterance=2),
+        duck_apply_timeout_s=0.5,
+    )
+    assert daemon.handle_toggle("nexus").ok is True
+    assert audio.capture_started.wait(timeout=1.0)
+    assert _wait(lambda: pactl.streams[10].volumes == [9830, 4915])
+    assert daemon.handle_toggle("nexus").ok is True
+    assert daemon.wait_for_idle(timeout=5.0) is True
+    assert audio.play_calls == 1
+    assert audio.volumes_at_play_start[0][10] == [9830, 4915]
+    assert pactl.streams[10].volumes == [65536, 32768]
+    daemon.shutdown()
+
+    # 2. Wedged pactl during Phase 2: TTS output is NOT delayed beyond duck_apply_timeout_s.
+    wedge_phase2 = threading.Event()
+    unblock = threading.Event()
+
+    def _wedged_on_phase2(
+        args: list[str], env: dict[str, str], timeout: float
+    ) -> subprocess.CompletedProcess[bytes]:
+        del env, timeout
+        if wedge_phase2.is_set():
+            unblock.wait(timeout=2.0)
+        return subprocess.CompletedProcess(args, 0, stdout=b"[]", stderr=b"")
+
+    slow_ducker = StreamDucker(
+        level_percent=15,
+        journal_path=tmp_path / "wedged" / "hushfin" / DUCK_STATE_FILENAME,
+        pactl_binary="/usr/bin/pactl",
+        runner=_wedged_on_phase2,
+        own_pids_provider=lambda: {4242},
+        poll_interval_s=0.05,
+        start_thread=True,
+    )
+    prep_started = threading.Event()
+    prep_release = threading.Event()
+    tts_slow = _ControlledTts(prep_started=prep_started, prep_release=prep_release)
+    audio_slow = _ControlledAudioIO()
+    daemon_slow = _daemon(
+        tmp_path / "wedged",
+        ducker=slow_ducker,
+        audio=audio_slow,
+        stt=MockStt(("What is NEXUS waiting on?",)),
+        tts=tts_slow,
+        duck_apply_timeout_s=0.08,
+    )
+    assert daemon_slow.handle_toggle("nexus").ok is True
+    assert audio_slow.capture_started.wait(timeout=1.0)
+    assert daemon_slow.handle_toggle("nexus").ok is True
+    assert prep_started.wait(timeout=2.0)
+    # Phase 1 restored cleanly; now wedge pactl right before Phase 2 audible TTS starts.
+    wedge_phase2.set()
+    t0 = time.monotonic()
+    prep_release.set()
+    assert audio_slow.tts_play_started.wait(timeout=1.0)
+    elapsed = time.monotonic() - t0
+    assert elapsed < 0.35, f"wedged pactl delayed TTS playback by {elapsed:.2f}s"
+    unblock.set()
+    assert daemon_slow.wait_for_idle(timeout=3.0) is True
+    daemon_slow.shutdown()
+
+
+@pytest.mark.parametrize(
+    ("label", "err_code", "err_msg"),
+    [
+        ("stale_run", "RUN_CLOSED", "run closed"),
+        ("terminal_gone", "terminal_not_found", "terminal handle closed"),
+    ],
+)
+def test_nexus_send_retry_keeps_ducking_until_resend_succeeds_then_restores(
+    tmp_path: Path,
+    label: str,
+    err_code: str,
+    err_msg: str,
+) -> None:
+    """Stale-run and terminal-gone resends restore ONLY after the retry succeeds."""
+    sub = tmp_path / label
+    pactl = FakePactl([FakeStream(10, [65536, 32768], serial="900")])
+    ducker = _real_ducker(sub, pactl)
+    h = _BridgeHarness(sub, FakeOrcaTerminals())
+    # Prime cached terminal + run so stale-run / terminal-gone resend path triggers.
+    h.bridge.send_prompt("Prime")
+
+    first_send_done = threading.Event()
+    resend_entered = threading.Event()
+    resend_release = threading.Event()
+    wait_entered = threading.Event()
+    wait_release = threading.Event()
+    attempts = 0
+    volumes_on_resend: list[list[int]] = []
+
+    def _send_hook(cmd: list[str]) -> subprocess.CompletedProcess[str] | None:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            first_send_done.set()
+            return _err(cmd, err_code, err_msg)
+        volumes_on_resend.append(list(pactl.streams[10].volumes))
+        resend_entered.set()
+        resend_release.wait(timeout=5.0)
+        return None
+
+    orig_popen = h._popen
+
+    def _wait_popen(cmd: list[str]) -> subprocess.Popen[str]:
+        wait_entered.set()
+        wait_release.wait(timeout=5.0)
+        return orig_popen(cmd)
+
+    h.send_hook = _send_hook
+    h.bridge._popen_factory = _wait_popen
+
+    audio = _VolumeCheckingAudio(pactl)
+    daemon = _daemon(sub, ducker=ducker, audio=audio, bridge=h.bridge, stt=MockStt((PROMPT,)))
+    assert daemon.handle_toggle("nexus").ok is True
+    assert audio.capture_started.wait(timeout=1.0)
+    assert _wait(lambda: pactl.streams[10].volumes == [9830, 4915])
+    assert daemon.handle_toggle("nexus").ok is True
+
+    # During the failed first attempt and while resend is executing, stream STAYS ducked!
+    assert first_send_done.wait(timeout=2.0)
+    assert resend_entered.wait(timeout=2.0)
+    assert volumes_on_resend == [[9830, 4915]]
+    assert ducker.active is True
+
+    # Resend succeeds -> restored immediately before reply wait!
+    resend_release.set()
+    assert wait_entered.wait(timeout=2.0)
+    assert _wait(lambda: not ducker.active and pactl.streams[10].volumes == [65536, 32768])
+
+    # Reply arrives -> re-ducks before audio, restores after audio.
+    wait_release.set()
+    assert daemon.wait_for_idle(timeout=5.0) is True
+    assert audio.play_calls == 1
+    assert audio.volumes_at_play_start[0][10] == [9830, 4915]
+    assert pactl.streams[10].volumes == [65536, 32768]
+    daemon.shutdown()
+
+
+def test_nexus_failed_send_cancelled_send_and_reply_timeout_never_leak_or_reduck(
+    tmp_path: Path,
+) -> None:
+    # 1. Failed send (non-retryable error): promptly releases capture ducking, never re-ducks.
+    pactl_err = FakePactl([FakeStream(10, [65536, 32768], serial="900")])
+    ducker_err = _real_ducker(tmp_path / "fail", pactl_err)
+    h_err = _BridgeHarness(tmp_path / "fail", FakeOrcaTerminals())
+    h_err.send_hook = lambda cmd: _err(cmd, "INTERNAL_ERROR", "send rejected")
+    audio_err = _VolumeCheckingAudio(pactl_err)
+    daemon_err = _daemon(
+        tmp_path / "fail",
+        ducker=ducker_err,
+        audio=audio_err,
+        bridge=h_err.bridge,
+        stt=MockStt((PROMPT,)),
+    )
+    assert daemon_err.handle_toggle("nexus").ok is True
+    assert audio_err.capture_started.wait(timeout=1.0)
+    assert _wait(lambda: pactl_err.streams[10].volumes == [9830, 4915])
+    assert daemon_err.handle_toggle("nexus").ok is True
+    assert daemon_err.wait_for_idle(timeout=3.0) is True
+    assert pactl_err.streams[10].volumes == [65536, 32768]
+    assert ducker_err.active is False
+    assert audio_err.play_calls == 0
+    assert "INTERNAL_ERROR" in str(daemon_err.status_dict()["last_error"])
+    daemon_err.shutdown()
+
+    # 2. Cancelled send (while send subprocess is in flight): promptly releases capture ducking.
+    pactl_can = FakePactl([FakeStream(10, [65536, 32768], serial="900")])
+    ducker_can = _real_ducker(tmp_path / "cancel", pactl_can)
+    h_can = _BridgeHarness(tmp_path / "cancel", FakeOrcaTerminals())
+    send_in_flight = threading.Event()
+    send_unblock = threading.Event()
+
+    def _slow_send(cmd: list[str]) -> subprocess.CompletedProcess[str] | None:
+        del cmd
+        send_in_flight.set()
+        send_unblock.wait(timeout=5.0)
+        return None
+
+    h_can.send_hook = _slow_send
+    audio_can = _VolumeCheckingAudio(pactl_can)
+    daemon_can = _daemon(
+        tmp_path / "cancel",
+        ducker=ducker_can,
+        audio=audio_can,
+        bridge=h_can.bridge,
+        stt=MockStt((PROMPT,)),
+    )
+    assert daemon_can.handle_toggle("nexus").ok is True
+    assert audio_can.capture_started.wait(timeout=1.0)
+    assert _wait(lambda: pactl_can.streams[10].volumes == [9830, 4915])
+    assert daemon_can.handle_toggle("nexus").ok is True
+    assert send_in_flight.wait(timeout=2.0)
+    assert pactl_can.streams[10].volumes == [9830, 4915]
+
+    assert daemon_can.handle_cancel().ok is True
+    assert pactl_can.streams[10].volumes == [65536, 32768]
+    assert ducker_can.active is False
+    send_unblock.set()
+    assert daemon_can.wait_for_idle(timeout=3.0) is True
+    assert pactl_can.streams[10].volumes == [65536, 32768]
+    assert audio_can.play_calls == 0
+    daemon_can.shutdown()
+
+    # 3. Reply timeout after accepted send: restored at send acceptance and NEVER re-ducks!
+    class _TimeoutAfterSentBridge(_BlockingBridge):
+        def send_prompt(self, prompt_text: str, **kwargs: Any) -> BridgeReply:
+            del prompt_text
+            cb = kwargs.get("on_prompt_sent")
+            if callable(cb):
+                cb()
+            self.entered.set()
+            self.release.wait(timeout=5.0)
+            raise OrcaBridgeTimeoutError("No reply message received from NEXUS within 1.0s.")
+
+    log_to = EventLog()
+    ducker_to = FakeDucker(tmp_path / "timeout", log_to)
+    bridge_to = _TimeoutAfterSentBridge()
+    audio_to = _ControlledAudioIO()
+    daemon_to = _daemon(
+        tmp_path / "timeout",
+        ducker=ducker_to,
+        audio=audio_to,
+        bridge=bridge_to,
+        stt=SpyStt(log_to, PROMPT),
+    )
+    assert daemon_to.handle_toggle("nexus").ok is True
+    assert audio_to.capture_started.wait(timeout=1.0)
+    assert daemon_to.handle_toggle("nexus").ok is True
+    assert bridge_to.entered.wait(timeout=2.0)
+    assert ducker_to.active is False
+
+    bridge_to.release.set()
+    assert daemon_to.wait_for_idle(timeout=3.0) is True
+    assert log_to.snapshot() == ["duck", "stt", "restore"]
+    assert ducker_to.active is False
+    assert "No reply message" in str(daemon_to.status_dict()["last_error"])
+    daemon_to.shutdown()
+
+
+def test_nexus_tts_prep_cancel_error_empty_and_midstream_error(tmp_path: Path) -> None:
+    # 1. Cancel during TTS preparation: already unducked, never re-ducks or plays audio.
+    log1 = EventLog()
+    ducker1 = FakeDucker(tmp_path / "prep_cancel", log1)
+    prep_started = threading.Event()
+    prep_release = threading.Event()
+    tts1 = _ControlledTts(prep_started=prep_started, prep_release=prep_release)
+    audio1 = SpyAudio(log1)
+    daemon1 = _daemon(
+        tmp_path / "prep_cancel", ducker=ducker1, audio=audio1, stt=SpyStt(log1), tts=tts1
+    )
+    daemon1.handle_toggle("nexus")
+    assert ducker1.begun.wait(timeout=1.0)
+    daemon1.handle_toggle("nexus")
+    assert prep_started.wait(timeout=2.0)
+    assert ducker1.active is False
+    daemon1.handle_cancel()
+    prep_release.set()
+    assert daemon1.wait_for_idle(timeout=3.0) is True
+    assert log1.snapshot() == ["duck", "stt", "restore"]
+    assert ducker1.active is False
+    daemon1.shutdown()
+
+    # 2. Error during TTS preparation: never re-ducks, records redacted error.
+    log2 = EventLog()
+    ducker2 = FakeDucker(tmp_path / "prep_err", log2)
+    tts2 = _ControlledTts(fail_before_first=RuntimeError("tts init exploded"))
+    audio2 = SpyAudio(log2)
+    daemon2 = _daemon(
+        tmp_path / "prep_err", ducker=ducker2, audio=audio2, stt=SpyStt(log2), tts=tts2
+    )
+    daemon2.handle_toggle("nexus")
+    assert ducker2.begun.wait(timeout=1.0)
+    daemon2.handle_toggle("nexus")
+    assert daemon2.wait_for_idle(timeout=3.0) is True
+    assert log2.snapshot() == ["duck", "stt", "restore"]
+    assert "tts init exploded" in str(daemon2.status_dict()["last_error"])
+    daemon2.shutdown()
+
+    # 3. TTS produces zero audible samples (only empty chunks): never re-ducks or plays.
+    log3 = EventLog()
+    ducker3 = FakeDucker(tmp_path / "empty_tts", log3)
+    tts3 = _ControlledTts(leading_empty_chunks=2, yield_nothing=True)
+    audio3 = SpyAudio(log3)
+    daemon3 = _daemon(
+        tmp_path / "empty_tts", ducker=ducker3, audio=audio3, stt=SpyStt(log3), tts=tts3
+    )
+    daemon3.handle_toggle("nexus")
+    assert ducker3.begun.wait(timeout=1.0)
+    daemon3.handle_toggle("nexus")
+    assert daemon3.wait_for_idle(timeout=3.0) is True
+    assert log3.snapshot() == ["duck", "stt", "restore"]
+    assert ducker3.active is False
+    daemon3.shutdown()
+
+    # 4. Mid-stream TTS error (after chunk 1): reply ducking was applied and is promptly restored!
+    log4 = EventLog()
+    ducker4 = FakeDucker(tmp_path / "mid_err", log4)
+    tts4 = _ControlledTts(fail_after_first=RuntimeError("sentence 2 synthesis failed"))
+    audio4 = SpyAudio(log4)
+    daemon4 = _daemon(
+        tmp_path / "mid_err", ducker=ducker4, audio=audio4, stt=SpyStt(log4), tts=tts4
+    )
+    daemon4.handle_toggle("nexus")
+    assert ducker4.begun.wait(timeout=1.0)
+    daemon4.handle_toggle("nexus")
+    assert daemon4.wait_for_idle(timeout=3.0) is True
+    assert log4.snapshot() == [
+        "duck",
+        "stt",
+        "restore",
+        "duck",
+        "play_start",
+        "play_end",
+        "restore",
+    ]
+    assert ducker4.active is False
+    assert "sentence 2 synthesis failed" in str(daemon4.status_dict()["last_error"])
+    daemon4.shutdown()
+
+
+def test_barging_into_later_turn_gates_stale_callbacks_delayed_replies_and_tts(
+    tmp_path: Path,
+) -> None:
+    """Turn 1's stale `on_prompt_sent`, delayed reply, and late TTS never touch Turn 2's audio."""
+    # Scenario A: Turn 1 cancelled before send completes; Turn 2 starts; Turn 1's stale
+    # `on_prompt_sent` AND delayed reply arrive while Turn 2 is actively capturing!
+    class _StaleCallbackAndReplyBridge(_BlockingBridge):
+        def __init__(self) -> None:
+            super().__init__(emit_prompt_sent=False)
+            self.release_turn1 = threading.Event()
+            self.turn1_unwound = threading.Event()
+            self.calls = 0
+
+        def send_prompt(self, prompt_text: str, **kwargs: Any) -> BridgeReply:
+            self.calls += 1
+            if self.calls == 1:
+                self.entered.set()
+                self.release_turn1.wait(timeout=5.0)
+                # Stale callback fires AFTER Turn 1 was cancelled and Turn 2 began!
+                cb = kwargs.get("on_prompt_sent")
+                if callable(cb):
+                    cb()
+                self.turn1_unwound.set()
+                return BridgeReply("run_stale", "stale reply", "stale reply", 1.0, False)
+            cb = kwargs.get("on_prompt_sent")
+            if callable(cb):
+                cb()
+            return BridgeReply("run_fresh", "fresh reply", "fresh reply", 1.0, False)
+
+    pactl = FakePactl([FakeStream(10, [65536, 32768], serial="900")])
+    ducker = _real_ducker(tmp_path / "barge_a", pactl)
+    bridge = _StaleCallbackAndReplyBridge()
+    audio = _VolumeCheckingAudio(pactl)
+    tts = MockTts(chunks_per_utterance=2)
+    daemon = _daemon(
+        tmp_path / "barge_a",
+        ducker=ducker,
+        audio=audio,
+        bridge=bridge,
+        stt=MockStt((PROMPT, PROMPT)),
+        tts=tts,
+    )
+
+    # Turn 1 starts, captures, enters bridge send, then is cancelled.
+    assert daemon.handle_toggle("nexus").ok is True
+    assert audio.capture_started.wait(timeout=1.0)
+    assert _wait(lambda: pactl.streams[10].volumes == [9830, 4915])
+    assert daemon.handle_toggle("nexus").ok is True
+    assert bridge.entered.wait(timeout=2.0)
+    assert daemon.handle_cancel().ok is True
+    assert pactl.streams[10].volumes == [65536, 32768]
+
+    # Turn 2 starts immediately and ducks stream 10 for capture.
+    audio.capture_started.clear()
+    assert daemon.handle_toggle("nexus").ok is True
+    assert audio.capture_started.wait(timeout=1.0)
+    assert _wait(lambda: pactl.streams[10].volumes == [9830, 4915])
+
+    # Release Turn 1's stale callback and delayed reply while Turn 2 is listening!
+    bridge.release_turn1.set()
+    assert bridge.turn1_unwound.wait(timeout=2.0)
+    time.sleep(0.08)
+
+    # Turn 2's capture ducking and state MUST be completely undisturbed, and stale reply unplayed!
+    assert daemon.state is DaemonState.LISTENING_NEXUS
+    assert ducker.active is True
+    assert pactl.streams[10].volumes == [9830, 4915]
+    assert tts.utterances == []
+    assert audio.play_calls == 0
+
+    # Turn 2 completes normally, speaks ONLY the fresh reply, and restores cleanly.
+    assert daemon.handle_toggle("nexus").ok is True
+    assert daemon.wait_for_idle(timeout=5.0) is True
+    assert tts.utterances == ["fresh reply"]
+    assert audio.play_calls == 1
+    assert pactl.streams[10].volumes == [65536, 32768]
+    daemon.shutdown()
+
+    # Scenario B: Turn 1 barged-in during SPEAKING -> Turn 2 starts immediately -> Turn 1's late
+    # playback exit cannot restore Turn 2's capture ducking.
+    pactl_b = FakePactl([FakeStream(10, [65536, 32768], serial="900")])
+    ducker_b = _real_ducker(tmp_path / "barge_b", pactl_b)
+    audio_b = _VolumeCheckingAudio(pactl_b, play_delay_s=0.4)
+    daemon_b = _daemon(
+        tmp_path / "barge_b",
+        ducker=ducker_b,
+        audio=audio_b,
+        stt=MockStt(("What is NEXUS waiting on?", "hello dictate")),
+        tts=MockTts(chunks_per_utterance=6, chunk_delay_ms=20.0),
+    )
+    assert daemon_b.handle_toggle("nexus").ok is True
+    assert audio_b.capture_started.wait(timeout=1.0)
+    assert daemon_b.handle_toggle("nexus").ok is True
+    assert audio_b.tts_play_started.wait(timeout=2.0)
+    assert _wait(lambda: pactl_b.streams[10].volumes == [9830, 4915])
+
+    # Barge in during SPEAKING -> immediately restores and returns to IDLE.
+    assert daemon_b.handle_toggle("nexus").detail == "interrupted"
+    assert pactl_b.streams[10].volumes == [65536, 32768]
+
+    # Rapidly start Turn 2 (DICTATE) right after barge-in.
+    audio_b.capture_started.clear()
+    assert daemon_b.handle_toggle("dictate").ok is True
+    assert audio_b.capture_started.wait(timeout=1.0)
+    assert _wait(lambda: pactl_b.streams[10].volumes == [9830, 4915])
+    time.sleep(0.1)
+    assert daemon_b.state is DaemonState.LISTENING_DICTATE
+    assert ducker_b.active is True
+    assert pactl_b.streams[10].volumes == [9830, 4915]
+
+    assert daemon_b.handle_toggle("dictate").ok is True
+    assert daemon_b.wait_for_idle(timeout=3.0) is True
+    assert pactl_b.streams[10].volumes == [65536, 32768]
+    daemon_b.shutdown()
+
+    # Scenario C: Turn 1 cancelled during slow TTS prep -> Turn 2 starts immediately -> Turn 1's
+    # late first PCM chunk cannot re-duck or play over Turn 2.
+    class _IgnoringCancelPrepTts(MockTts):
+        def __init__(self) -> None:
+            super().__init__(chunks_per_utterance=2)
+            self.turn1_prep_started = threading.Event()
+            self.turn1_prep_release = threading.Event()
+            self.calls = 0
+
+        def synthesize_stream(
+            self,
+            text: str,
+            *,
+            cancel_event: threading.Event | None = None,
+        ) -> Iterator[PcmChunk]:
+            self.calls += 1
+            if self.calls == 1:
+                self.turn1_prep_started.set()
+                self.turn1_prep_release.wait(timeout=5.0)
+                # Deliberately ignore cancel_event and yield a late chunk for Turn 1.
+                yield PcmChunk(
+                    data=bytes(self._chunk_bytes),
+                    sample_rate=self._sample_rate,
+                    channels=1,
+                    sample_width=2,
+                    text_segment=text,
+                )
+                return
+            yield from super().synthesize_stream(text, cancel_event=cancel_event)
+
+    pactl_prep = FakePactl([FakeStream(10, [65536, 32768], serial="900")])
+    ducker_prep = _real_ducker(tmp_path / "barge_prep", pactl_prep)
+    tts_prep = _IgnoringCancelPrepTts()
+    audio_prep = _VolumeCheckingAudio(pactl_prep)
+    daemon_prep = _daemon(
+        tmp_path / "barge_prep",
+        ducker=ducker_prep,
+        audio=audio_prep,
+        stt=MockStt(("What is NEXUS waiting on?", "dictate turn 2")),
+        tts=tts_prep,
+    )
+    assert daemon_prep.handle_toggle("nexus").ok is True
+    assert audio_prep.capture_started.wait(timeout=1.0)
+    assert daemon_prep.handle_toggle("nexus").ok is True
+    assert tts_prep.turn1_prep_started.wait(timeout=2.0)
+    assert ducker_prep.active is False
+    assert daemon_prep.handle_cancel().ok is True
+
+    audio_prep.capture_started.clear()
+    assert daemon_prep.handle_toggle("dictate").ok is True
+    assert audio_prep.capture_started.wait(timeout=1.0)
+    assert _wait(lambda: pactl_prep.streams[10].volumes == [9830, 4915])
+
+    tts_prep.turn1_prep_release.set()
+    time.sleep(0.08)
+    assert daemon_prep.state is DaemonState.LISTENING_DICTATE
+    assert ducker_prep.active is True
+    assert pactl_prep.streams[10].volumes == [9830, 4915]
+    assert audio_prep.play_calls == 0
+
+    assert daemon_prep.handle_toggle("dictate").ok is True
+    assert daemon_prep.wait_for_idle(timeout=3.0) is True
+    assert pactl_prep.streams[10].volumes == [65536, 32768]
+    daemon_prep.shutdown()
+
+    # Scenario D: Rapid back-to-back NEXUS turns preserve independent snapshots & baselines.
+    pactl_c = FakePactl([FakeStream(10, [60000, 60000], serial="900")])
+    ducker_c = _real_ducker(tmp_path / "rapid", pactl_c)
+    audio_c = _VolumeCheckingAudio(pactl_c)
+    daemon_c = _daemon(
+        tmp_path / "rapid",
+        ducker=ducker_c,
+        audio=audio_c,
+        stt=MockStt(("What is NEXUS waiting on?", "What is NEXUS waiting on?")),
+        tts=MockTts(chunks_per_utterance=2),
+    )
+    for expected_base in ([60000, 60000], [30000, 30000]):
+        pactl_c.streams[10].volumes = list(expected_base)
+        audio_c.capture_started.clear()
+        assert daemon_c.handle_toggle("nexus").ok is True
+        assert audio_c.capture_started.wait(timeout=1.0)
+        assert daemon_c.handle_toggle("nexus").ok is True
+        assert daemon_c.wait_for_idle(timeout=5.0) is True
+        assert pactl_c.streams[10].volumes == expected_base
+        assert ducker_c.active is False
+    assert audio_c.play_calls == 2
+    assert audio_c.volumes_at_play_start[0][10] == [9000, 9000]
+    assert audio_c.volumes_at_play_start[1][10] == [4500, 4500]
+    daemon_c.shutdown()
+
+
+def test_nexus_two_phase_missing_pactl_remains_fail_open(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("PATH", str(tmp_path / "no_pactl"))
+    h = _BridgeHarness(tmp_path, FakeOrcaTerminals())
+    audit = AuditLogger(tmp_path / "audit")
+    audio = _ControlledAudioIO()
+    tts = MockTts(chunks_per_utterance=2)
+    daemon = HushfinDaemon(
+        audio=audio,
+        stt=MockStt((PROMPT,)),
+        tts=tts,
+        orca_read=DryRunOrcaReadAdapter(),
+        orca_bridge=h.bridge,
+        orca_prompt_bridge=True,
+        audio_cues=False,
+        duck_other_apps=True,
+        duck_state_path=tmp_path / "hushfin" / DUCK_STATE_FILENAME,
+        audit_logger=audit,
+    )
+    assert daemon.handle_toggle("nexus").ok is True
+    assert audio.capture_started.wait(timeout=1.0)
+    assert daemon.handle_toggle("nexus").ok is True
+    assert daemon.wait_for_idle(timeout=5.0) is True
+    assert tts.utterances == ["All good."]
+    assert daemon.status_dict()["turns_completed"] == 1
+    assert "pactl" in str(daemon.status_dict()["last_error"])
+    assert not (tmp_path / "hushfin" / DUCK_STATE_FILENAME).exists()
     daemon.shutdown()

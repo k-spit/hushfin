@@ -1129,3 +1129,72 @@ def test_poller_thread_retries_orphan_recovery_across_ticks_then_ducks_and_resto
     assert fresh.restore() is True
     assert pactl.streams[10].volumes == [65536, 32768]
     assert not _journal(tmp_path).exists()
+
+
+def test_wait_until_applied_waits_for_initial_duck_and_respects_timeout_and_cancel(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 1. Normal poller thread: wait_until_applied blocks until the first poll applies attenuation.
+    pactl = FakePactl([FakeStream(10, [65536, 32768], serial="900")])
+    pactl.on_set = lambda _idx, _vals: time.sleep(0.05)
+    ducker = _make(tmp_path, pactl, poll_interval_s=0.01)
+    ducker._start_thread = True
+    assert ducker.begin() is True
+    assert ducker.wait_until_applied(timeout_s=1.0) is True
+    assert pactl.streams[10].volumes == [9830, 4915]
+    assert ducker.restore() is True
+    assert pactl.streams[10].volumes == [65536, 32768]
+
+    # 2. Slow/wedged pactl: wait_until_applied returns False after bounded timeout (no lock stall).
+    unblock = threading.Event()
+
+    def _slow_runner(
+        args: list[str], env: dict[str, str], timeout: float
+    ) -> subprocess.CompletedProcess[bytes]:
+        del env, timeout
+        unblock.wait(timeout=2.0)
+        return subprocess.CompletedProcess(args, 0, stdout=b"[]", stderr=b"")
+
+    slow_ducker = StreamDucker(
+        level_percent=15,
+        journal_path=tmp_path / "slow" / DUCK_STATE_FILENAME,
+        pactl_binary="/usr/bin/pactl",
+        runner=_slow_runner,
+        own_pids_provider=lambda: {OWN_PID},
+        poll_interval_s=0.05,
+        start_thread=True,
+    )
+    assert slow_ducker.begin() is True
+    t0 = time.monotonic()
+    assert slow_ducker.wait_until_applied(timeout_s=0.08) is False
+    elapsed = time.monotonic() - t0
+    assert elapsed < 0.35
+
+    # Cooperative cancel aborts immediately even with a large timeout.
+    cancel_ev = threading.Event()
+    threading.Timer(0.03, cancel_ev.set).start()
+    t1 = time.monotonic()
+    assert slow_ducker.wait_until_applied(timeout_s=2.0, cancel_event=cancel_ev) is False
+    assert (time.monotonic() - t1) < 0.35
+    unblock.set()
+    assert slow_ducker.restore() is True
+
+    # 3. Missing pactl unblocks promptly and remains fail-open.
+    monkeypatch.setenv("PATH", str(tmp_path / "no_pactl"))
+    missing_ducker = StreamDucker(
+        level_percent=15,
+        journal_path=tmp_path / "missing" / DUCK_STATE_FILENAME,
+        poll_interval_s=0.05,
+        start_thread=True,
+    )
+    assert missing_ducker.begin() is True
+    t2 = time.monotonic()
+    assert missing_ducker.wait_until_applied(timeout_s=1.0) is True
+    assert (time.monotonic() - t2) < 0.35
+    assert missing_ducker.restore() is True
+
+    # 4. start_thread=False returns True immediately.
+    manual = _make(tmp_path, pactl)
+    assert manual.begin() is True
+    assert manual.wait_until_applied(timeout_s=0.01) is True
+    assert manual.restore() is True

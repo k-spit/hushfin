@@ -2101,3 +2101,143 @@ def test_is_reply_to_prompt_enforces_exact_subject_contract_and_rejects_near_mat
     with pytest.raises(OrcaBridgeTimeoutError, match="No reply message"):
         h.bridge.send_prompt("Hello?")
     assert h.wait_queue == []
+
+
+def test_bridge_on_prompt_sent_fires_after_accepted_send_and_before_reply_wait(
+    tmp_path: Path,
+) -> None:
+    """`on_prompt_sent` fires strictly after send acceptance and before `check --wait` starts."""
+    h = _BridgeHarness(tmp_path, FakeOrcaTerminals())
+    wait_started = threading.Event()
+    release_wait = threading.Event()
+    sent_fired = threading.Event()
+
+    orig_popen = h._popen
+
+    def _blocking_popen(cmd: list[str]) -> subprocess.Popen[str]:
+        h.events.append("wait_start")
+        wait_started.set()
+        release_wait.wait(timeout=5.0)
+        return orig_popen(cmd)
+
+    h.bridge._popen_factory = _blocking_popen
+
+    def _on_sent() -> None:
+        h.events.append("prompt_sent")
+        sent_fired.set()
+
+    replies: list[str] = []
+    worker = threading.Thread(
+        target=lambda: replies.append(
+            h.bridge.send_prompt("Delayed reply question", on_prompt_sent=_on_sent).raw_reply
+        ),
+        daemon=True,
+    )
+    worker.start()
+
+    # Callback MUST fire BEFORE `check --wait` finishes (not when send_prompt returns!).
+    assert wait_started.wait(timeout=2.0)
+    assert sent_fired.is_set() is True
+    assert replies == [], "send_prompt must still be blocked waiting for the reply"
+    assert h.events == ["drain", "send", "prompt_sent", "wait_start"]
+
+    release_wait.set()
+    worker.join(timeout=3.0)
+    assert not worker.is_alive()
+    assert replies == ["All good."]
+    assert h.events.count("prompt_sent") == 1
+
+
+def test_bridge_on_prompt_sent_handles_resend_failures_cancel_and_timeout(tmp_path: Path) -> None:
+    # 1. Stale-run resend: callback fires ONCE only after the resend succeeds (before wait).
+    h_stale = _BridgeHarness(tmp_path / "stale", FakeOrcaTerminals())
+    h_stale.bridge.send_prompt("Prime cached run")
+    h_stale.events.clear()
+    attempts = 0
+
+    def _fail_first_stale(cmd: list[str]) -> subprocess.CompletedProcess[str] | None:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            return _err(cmd, "RUN_CLOSED", "run closed")
+        return None
+
+    h_stale.send_hook = _fail_first_stale
+    h_stale.bridge.send_prompt(
+        "Retry after stale run",
+        on_prompt_sent=lambda: h_stale.events.append("prompt_sent"),
+    )
+    assert h_stale.events == ["drain", "send", "send", "prompt_sent", "wait"]
+
+    # 2. Terminal-gone resend: callback fires ONCE only after the resend succeeds (before wait).
+    h_term = _BridgeHarness(tmp_path / "term", FakeOrcaTerminals())
+    h_term.bridge.send_prompt("Prime terminal")
+    h_term.events.clear()
+    term_attempts = 0
+
+    def _fail_first_term(cmd: list[str]) -> subprocess.CompletedProcess[str] | None:
+        nonlocal term_attempts
+        term_attempts += 1
+        if term_attempts == 1:
+            return _err(cmd, "terminal_not_found", "terminal handle closed")
+        return None
+
+    h_term.send_hook = _fail_first_term
+    h_term.bridge.send_prompt(
+        "Retry after terminal gone",
+        on_prompt_sent=lambda: h_term.events.append("prompt_sent"),
+    )
+    assert h_term.events == ["drain", "send", "send", "prompt_sent", "wait"]
+
+    # 3. Non-retryable send failure: callback MUST NOT fire.
+    h_err = _BridgeHarness(tmp_path / "err", FakeOrcaTerminals())
+    h_err.send_hook = lambda cmd: _err(cmd, "INTERNAL_ERROR", "upstream failed")
+    fired_err: list[str] = []
+    with pytest.raises(OrcaBridgeError, match="INTERNAL_ERROR"):
+        h_err.bridge.send_prompt("Boom", on_prompt_sent=lambda: fired_err.append("sent"))
+    assert fired_err == []
+
+    # 4. Failed resend (second send also fails): callback MUST NOT fire.
+    h_resend_fail = _BridgeHarness(tmp_path / "resend_fail", FakeOrcaTerminals())
+    h_resend_fail.bridge.send_prompt("Prime")
+    h_resend_fail.send_hook = lambda cmd: _err(cmd, "RUN_CLOSED", "still closed")
+    fired_resend_fail: list[str] = []
+    with pytest.raises(OrcaBridgeError, match="RUN_CLOSED"):
+        h_resend_fail.bridge.send_prompt(
+            "Both fail", on_prompt_sent=lambda: fired_resend_fail.append("sent")
+        )
+    assert fired_resend_fail == []
+
+    # 5. Cancelled before resend: callback MUST NOT fire and second send does not execute.
+    h_cancel = _BridgeHarness(tmp_path / "cancel", FakeOrcaTerminals())
+    h_cancel.bridge.send_prompt("Prime")
+    cancel_ev = threading.Event()
+    sends_after_prime = 0
+
+    def _fail_and_cancel(cmd: list[str]) -> subprocess.CompletedProcess[str] | None:
+        nonlocal sends_after_prime
+        sends_after_prime += 1
+        cancel_ev.set()
+        return _err(cmd, "RUN_CLOSED", "closed")
+
+    h_cancel.send_hook = _fail_and_cancel
+    fired_cancel: list[str] = []
+    with pytest.raises(OrcaBridgeCancelledError):
+        h_cancel.bridge.send_prompt(
+            "Cancel on retry",
+            cancel_event=cancel_ev,
+            on_prompt_sent=lambda: fired_cancel.append("sent"),
+        )
+    assert sends_after_prime == 1
+    assert fired_cancel == []
+
+    # 6. Reply timeout after accepted send: callback fires ONCE before wait times out.
+    h_timeout = _BridgeHarness(tmp_path / "timeout", FakeOrcaTerminals(), reply_timeout_s=1.0)
+    h_timeout.check_payload = _wait_result()
+    fired_timeout: list[str] = []
+    with pytest.raises(OrcaBridgeTimeoutError):
+        h_timeout.bridge.send_prompt(
+            "No answer",
+            on_prompt_sent=lambda: fired_timeout.append("sent"),
+        )
+    assert fired_timeout == ["sent"]

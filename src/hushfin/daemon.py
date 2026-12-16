@@ -6,12 +6,12 @@ import inspect
 import signal
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
 from typing import Any, Literal
 
 from hushfin.audio.cues import CuePlayer
-from hushfin.audio.ducking import StreamDucker, journal_exists
+from hushfin.audio.ducking import DEFAULT_INITIAL_DUCK_WAIT_S, StreamDucker, journal_exists
 from hushfin.audio.pipewire import PipeWireError, zero_bytearray
 from hushfin.clipboard.wayland import ClipboardAdapter, ClipboardError, DryRunClipboard
 from hushfin.config import (
@@ -35,6 +35,7 @@ from hushfin.interfaces import (
 )
 from hushfin.orca.adapter import is_status_query
 from hushfin.orca.bridge import (
+    BridgeReply,
     OrcaBridgeCancelledError,
     OrcaBridgeDisabledError,
     OrcaBridgeError,
@@ -179,6 +180,7 @@ class HushfinDaemon:
         duck_level_percent: int = DEFAULT_DUCK_LEVEL_PERCENT,
         ducker: StreamDucker | None = None,
         duck_state_path: Path | None = None,
+        duck_apply_timeout_s: float = DEFAULT_INITIAL_DUCK_WAIT_S,
         preload: bool = True,
         dry_run: bool = False,
         install_sigusr1: bool = True,
@@ -218,6 +220,7 @@ class HushfinDaemon:
             )
         self._duck_other_apps = duck_other_apps
         self._duck_level_percent = duck_level_percent
+        self._duck_apply_timeout_s = max(0.0, float(duck_apply_timeout_s))
         self._duck_state_path: Path = (
             duck_state_path if duck_state_path is not None else default_duck_state_path()
         )
@@ -301,19 +304,52 @@ class HushfinDaemon:
     def ducking_enabled(self) -> bool:
         return self._duck_other_apps and self._ducker is not None
 
-    def _begin_ducking(self, gen: int) -> None:
+    def _begin_ducking(
+        self,
+        gen: int,
+        *,
+        wait_for_apply: bool = False,
+        cancel_event: threading.Event | None = None,
+    ) -> None:
         """Duck other apps for turn `gen` unless a newer turn already superseded it."""
         ducker = self._ducker
         if self._dry_run or not self._duck_other_apps or ducker is None:
             return
+        started = False
         try:
             with self._duck_lock:
-                if not self._is_current_gen(gen):
+                if not self._is_current_gen(gen) or (
+                    cancel_event is not None and cancel_event.is_set()
+                ):
                     return
                 if self._duck_owner_gen is not None and self._duck_owner_gen != gen:
                     ducker.restore()  # leftover of an older turn: restore before re-ducking
                 self._duck_owner_gen = gen
-                ducker.begin()
+                started = bool(ducker.begin())
+        except Exception as exc:
+            self._note_ducking_exception(exc)
+            return
+
+        if wait_for_apply and started:
+            try:
+                ducker.wait_until_applied(
+                    timeout_s=self._duck_apply_timeout_s,
+                    cancel_event=cancel_event,
+                )
+            except Exception as exc:
+                self._note_ducking_exception(exc)
+
+    def _restore_ducking_for_current_turn(self, gen: int) -> None:
+        """Restore ducking owned by `gen` only while `gen` is still the current turn."""
+        ducker = self._ducker
+        if self._dry_run or ducker is None:
+            return
+        try:
+            with self._duck_lock:
+                if not self._is_current_gen(gen) or self._duck_owner_gen != gen:
+                    return
+                self._duck_owner_gen = None
+                ducker.restore()
         except Exception as exc:
             self._note_ducking_exception(exc)
 
@@ -756,9 +792,9 @@ class HushfinDaemon:
                     {"mode": mode, "error": safe_err},
                 )
         finally:
-            # NEXUS keeps other apps ducked through PROCESSING and SPEAKING and restores here when
-            # the turn ends (reply finished, interrupted, bridge error, cancel). A stale worker
-            # (older generation) is a no-op and can never restore a newer turn's ducking.
+            # Safety-net restore when a turn ends (empty transcript, capture/STT/bridge/TTS error,
+            # cancel, or normal completion). A stale worker (older generation) is a no-op and can
+            # never restore a newer turn's ducking.
             self._restore_ducking(gen)
             with self._lock:
                 if self._turn_generation == gen:
@@ -812,6 +848,37 @@ class HushfinDaemon:
                 payload["text"] = self._redactor.redact_text(copy_res.copied_text).text
             self._audit.log_event("daemon_dictate", payload)
 
+    def _send_bridge_prompt(
+        self,
+        prompt_text: str,
+        *,
+        language: LanguageCode,
+        cancel_event: threading.Event,
+        on_prompt_sent: Callable[[], None],
+    ) -> BridgeReply:
+        assert self._orca_bridge is not None
+        send_fn = self._orca_bridge.send_prompt
+        params: Mapping[str, inspect.Parameter]
+        try:
+            params = inspect.signature(send_fn).parameters
+        except (TypeError, ValueError):
+            params = {}
+        supports_callback = "on_prompt_sent" in params or any(
+            param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values()
+        )
+        if supports_callback:
+            return send_fn(
+                prompt_text,
+                language=language,
+                cancel_event=cancel_event,
+                on_prompt_sent=on_prompt_sent,
+            )
+        return send_fn(
+            prompt_text,
+            language=language,
+            cancel_event=cancel_event,
+        )
+
     def _finish_nexus_turn(
         self,
         gen: int,
@@ -834,23 +901,35 @@ class HushfinDaemon:
         reply_text = ""
 
         if self._orca_read is not None and is_status_query(redacted_prompt):
+            self._restore_ducking_for_current_turn(gen)
             snap = self._orca_read.fetch_status_snapshot(language=active_lang)
             reply_text = snap.speech_summary
         elif self._orca_prompt_bridge and self._orca_bridge is not None:
             route = "orca_prompt_bridge"
+
+            def _on_prompt_sent() -> None:
+                if cancel_ev.is_set():
+                    return
+                self._restore_ducking_for_current_turn(gen)
+
             try:
-                bridge_reply = self._orca_bridge.send_prompt(
+                bridge_reply = self._send_bridge_prompt(
                     redacted_prompt,
                     language=active_lang,
                     cancel_event=cancel_ev,
+                    on_prompt_sent=_on_prompt_sent,
                 )
                 reply_text = bridge_reply.spoken_text
             except OrcaBridgeCancelledError:
                 return
             except OrcaBridgeDisabledError as exc:
+                self._restore_ducking_for_current_turn(gen)
                 route = "bridge_disabled"
                 reply_text = str(exc)
             except OrcaBridgeError as exc:
+                self._restore_ducking(gen)
+                if cancel_ev.is_set() or not self._is_current_gen(gen):
+                    return
                 safe_err = self._redactor.redact_text(str(exc)).text
                 with self._lock:
                     if self._turn_generation == gen:
@@ -862,7 +941,11 @@ class HushfinDaemon:
                         {"error": safe_err},
                     )
                 return
+            # Ensure normal playback during TTS preparation even if a custom bridge stub did not
+            # invoke `on_prompt_sent`.
+            self._restore_ducking_for_current_turn(gen)
         else:
+            self._restore_ducking_for_current_turn(gen)
             route = "bridge_disabled"
             reply_text = disabled_bridge_message(active_lang)
 
@@ -873,17 +956,61 @@ class HushfinDaemon:
         if not safe_reply:
             return
 
-        # Wait briefly so any short `send_done` cue finishes before TTS playback opens `pw-play`.
-        if not cancel_ev.is_set():
-            self._cues.wait_idle(timeout=0.25)
-
-        with self._lock:
-            if self._turn_generation != gen or cancel_ev.is_set():
-                return
-            self._state = DaemonState.SPEAKING
-
+        # Keep normal playback during TTS preparation until the first audible PCM chunk is ready.
         chunks = self._tts.synthesize_stream(safe_reply, cancel_event=cancel_ev)
-        playback_ms = self._audio.play_stream(chunks, cancel_event=cancel_ev)
+        first_chunk: PcmChunk | None = None
+        playback_ms = 0.0
+        spoke_audio = False
+        try:
+            for candidate in chunks:
+                if cancel_ev.is_set() or not self._is_current_gen(gen):
+                    return
+                if candidate.data:
+                    first_chunk = candidate
+                    break
+
+            if cancel_ev.is_set() or not self._is_current_gen(gen):
+                return
+
+            if first_chunk is not None:
+                # Wait briefly so any short `send_done` cue finishes before TTS opens `pw-play`.
+                if not cancel_ev.is_set():
+                    self._cues.wait_idle(timeout=0.25)
+
+                with self._lock:
+                    if self._turn_generation != gen or cancel_ev.is_set():
+                        return
+                    self._state = DaemonState.SPEAKING
+
+                # Fresh volume snapshot + duck immediately before audible TTS starts.
+                self._begin_ducking(gen, wait_for_apply=True, cancel_event=cancel_ev)
+
+                if cancel_ev.is_set() or not self._is_current_gen(gen):
+                    return
+
+                def _chained_chunks(
+                    head: PcmChunk = first_chunk,
+                    tail: Iterator[PcmChunk] = chunks,
+                ) -> Iterator[PcmChunk]:
+                    yield head
+                    yield from tail
+
+                try:
+                    playback_ms = self._audio.play_stream(
+                        _chained_chunks(),
+                        cancel_event=cancel_ev,
+                    )
+                    spoke_audio = True
+                finally:
+                    self._restore_ducking(gen)
+        finally:
+            close_fn = getattr(chunks, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
+
         interrupted = cancel_ev.is_set() or not self._is_current_gen(gen)
 
         with self._lock:
@@ -898,7 +1025,7 @@ class HushfinDaemon:
                     "language": active_lang,
                     "transcript": redacted_prompt,
                     "response": safe_reply,
-                    "spoken": not interrupted,
+                    "spoken": spoke_audio and not interrupted,
                     "interrupted": interrupted,
                     "playback_ms": round(playback_ms, 3),
                     "keep_audio": self._keep_audio,

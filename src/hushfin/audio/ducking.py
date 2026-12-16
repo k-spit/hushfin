@@ -41,6 +41,7 @@ DUCK_STATE_FILENAME = "duck-state.json"
 JOURNAL_VERSION = 1
 HARD_RESTORE_CAP_S = 300.0
 DEFAULT_POLL_INTERVAL_S = 0.5
+DEFAULT_INITIAL_DUCK_WAIT_S = 0.5
 MAX_DUCK_LEVEL_PERCENT = 90
 # pipewire-pulse stores volumes as floats; allow a couple of raw units of round-trip drift when
 # deciding whether the user changed a stream's volume after we ducked it.
@@ -521,6 +522,8 @@ class StreamDucker:
         self._session = 0
         self._started_at = 0.0
         self._stop_event = threading.Event()
+        self._first_poll_done = threading.Event()
+        self._first_poll_done.set()
         self._thread: threading.Thread | None = None
         self._last_error: str | None = None
         self._reported_errors: set[str] = set()
@@ -654,41 +657,87 @@ class StreamDucker:
             self._started_at = self._clock()
             self._stop_event = threading.Event()
             stop = self._stop_event
+            ready = threading.Event()
+            if not self._start_thread:
+                ready.set()
+            self._first_poll_done = ready
             self._recovery_pending = bool(self._ducked) or journal_exists(self._journal_path)
-        if not self._start_thread:
-            return True
+            if not self._start_thread:
+                return True
         try:
             thread = threading.Thread(
                 target=self._run_loop,
-                args=(session, stop),
+                args=(session, stop, ready),
                 name="hushfin-ducker",
                 daemon=True,
             )
             with self._lock:
+                if self._session != session or not self._active:
+                    ready.set()
+                    return False
                 self._thread = thread
             thread.start()
         except RuntimeError as exc:  # pragma: no cover - thread start failure is exotic
             self._report_error(f"could not start ducking thread: {exc}")
+            ready.set()
             with self._lock:
-                self._active = False
+                if self._session == session:
+                    self._active = False
             return False
         return True
 
-    def _run_loop(self, session: int, stop: threading.Event) -> None:
-        while not stop.is_set():
-            try:
-                if not self.poll_once(session=session):
+    def wait_until_applied(
+        self,
+        timeout_s: float = DEFAULT_INITIAL_DUCK_WAIT_S,
+        *,
+        cancel_event: threading.Event | None = None,
+    ) -> bool:
+        """Wait briefly for the active session's initial duck pass to finish.
+
+        Lock-free with respect to `self._lock` so a slow `pactl` call can never stretch the wait
+        beyond `timeout_s`. Returns True once the first poll pass completes (or when no poller
+        thread is active), and False if `cancel_event` fired or the timeout elapsed first.
+        """
+        if cancel_event is not None and cancel_event.is_set():
+            return False
+        ready = self._first_poll_done
+        if ready.is_set():
+            return True
+        deadline = time.monotonic() + max(0.0, float(timeout_s))
+        while not ready.is_set():
+            if cancel_event is not None and cancel_event.is_set():
+                return False
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                return ready.is_set()
+            ready.wait(timeout=min(0.01, remaining))
+        return True
+
+    def _run_loop(
+        self,
+        session: int,
+        stop: threading.Event,
+        ready: threading.Event,
+    ) -> None:
+        try:
+            while not stop.is_set():
+                try:
+                    if not self.poll_once(session=session):
+                        return
+                except DuckingUnavailableError as exc:
+                    self._report_error(exc)
+                    with self._lock:
+                        if self._session == session:
+                            self._active = False
                     return
-            except DuckingUnavailableError as exc:
-                self._report_error(exc)
-                with self._lock:
-                    if self._session == session:
-                        self._active = False
-                return
-            except Exception as exc:
-                self._report_error(exc)
-            if stop.wait(self._poll_interval_s):
-                return
+                except Exception as exc:
+                    self._report_error(exc)
+                finally:
+                    ready.set()
+                if stop.wait(self._poll_interval_s):
+                    return
+        finally:
+            ready.set()
 
     def _recover_pending_locked(self) -> bool:
         """Attempt pending leftover/orphan recovery. True once nothing unrecovered remains."""
@@ -784,6 +833,7 @@ class StreamDucker:
         with self._lock:
             self._active = False
             self._stop_event.set()
+            self._first_poll_done.set()
             thread = self._thread
             self._thread = None
             try:

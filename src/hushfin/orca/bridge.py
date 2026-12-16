@@ -1162,8 +1162,15 @@ class OrcaVoiceBridge:
         *,
         language: LanguageCode = "en",
         cancel_event: threading.Event | None = None,
+        on_prompt_sent: Callable[[], None] | None = None,
     ) -> BridgeReply:
-        """Send a redacted prompt to `bot:<bot_name>` and wait cooperatively for its reply."""
+        """Send a redacted prompt to `bot:<bot_name>` and wait cooperatively for its reply.
+
+        If `on_prompt_sent` is provided, it is invoked once Orca has accepted the prompt for
+        sending (including after a terminal-gone or stale-run resend) and before waiting for the
+        matching reply. It is never called when sending fails, is disabled, or is cancelled before
+        acceptance.
+        """
         if not self._enabled:
             raise OrcaBridgeDisabledError(disabled_bridge_message(language))
 
@@ -1188,6 +1195,9 @@ class OrcaVoiceBridge:
         # be mistaken for the answer to this one.
         drained_count = self._drain_mailbox(binary, handle, run_id)
 
+        if cancel_event is not None and cancel_event.is_set():
+            raise OrcaBridgeCancelledError("Orca bridge cancelled before send.")
+
         # A reply is only accepted for this exact prompt: unique subject per prompt (retries of
         # the same prompt reuse it, so a resend after a rejected identity stays correlated).
         nonce = new_prompt_nonce()
@@ -1199,14 +1209,30 @@ class OrcaVoiceBridge:
                 self._send_to_run(binary, run_id, handle, body_path, subject)
             except OrcaBridgeError as exc:
                 if _is_terminal_gone_error(exc):
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise OrcaBridgeCancelledError(
+                            "Orca bridge cancelled before resend."
+                        ) from exc
                     # Orca explicitly rejected our caller identity (nothing delivered): recreate
                     # the terminal and its Run once, then resend exactly once.
                     handle = self._ensure_terminal_handle(binary, force_new=True)
                     run_id = self._ensure_run_id(binary, handle, force_new=True)
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise OrcaBridgeCancelledError(
+                            "Orca bridge cancelled before resend."
+                        ) from exc
                     self._send_to_run(binary, run_id, handle, body_path, subject)
                 elif had_cached_run and _is_stale_run_error(exc):
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise OrcaBridgeCancelledError(
+                            "Orca bridge cancelled before resend."
+                        ) from exc
                     # Cached Run was explicitly reported missing/closed/unknown; recreate once.
                     run_id = self._ensure_run_id(binary, handle, force_new=True)
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise OrcaBridgeCancelledError(
+                            "Orca bridge cancelled before resend."
+                        ) from exc
                     self._send_to_run(binary, run_id, handle, body_path, subject)
                 else:
                     raise
@@ -1215,6 +1241,9 @@ class OrcaVoiceBridge:
 
         if cancel_event is not None and cancel_event.is_set():
             raise OrcaBridgeCancelledError("Orca bridge cancelled after send.")
+
+        if on_prompt_sent is not None:
+            on_prompt_sent()
 
         extracted: str | None = None
         reply_deadline = time.monotonic() + self._reply_timeout_s

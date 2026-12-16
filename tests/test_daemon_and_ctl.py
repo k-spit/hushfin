@@ -9,7 +9,7 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -209,9 +209,15 @@ class _PreloadSpyTts(MockTts):
 class _BlockingBridge(OrcaVoiceBridge):
     """Fake bridge whose send_prompt blocks until cancel_event or release_event."""
 
-    def __init__(self, *, reply_text: str = "NEXUS says everything looks green.") -> None:
+    def __init__(
+        self,
+        *,
+        reply_text: str = "NEXUS says everything looks green.",
+        emit_prompt_sent: bool = True,
+    ) -> None:
         super().__init__(enabled=True)
         self._reply_text = reply_text
+        self._emit_prompt_sent = emit_prompt_sent
         self.entered = threading.Event()
         self.release = threading.Event()
         self.cancelled = threading.Event()
@@ -227,9 +233,12 @@ class _BlockingBridge(OrcaVoiceBridge):
         *,
         language: LanguageCode = "en",
         cancel_event: threading.Event | None = None,
+        on_prompt_sent: Callable[[], None] | None = None,
     ) -> BridgeReply:
         del language
         self.prompts.append(prompt_text)
+        if self._emit_prompt_sent and on_prompt_sent is not None:
+            on_prompt_sent()
         self.entered.set()
         while not self.release.is_set():
             if cancel_event is not None and cancel_event.is_set():
