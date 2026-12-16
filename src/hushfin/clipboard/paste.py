@@ -11,12 +11,14 @@ Design invariants:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
 import subprocess
 import sys
 import threading
+import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -160,6 +162,7 @@ class TargetSnapshot:
             "tag": self.tag,
             "xml_roles": self.xml_roles,
             "element_id": self.element_id,
+            "input_type": self.input_type,
             "normalized_class_tokens": list(self.normalized_class_tokens),
             "name_hash": self.name_hash,
         }
@@ -361,6 +364,7 @@ def targets_match(pinned: TargetSnapshot, current: TargetSnapshot | None) -> boo
         and pinned.tag == current.tag
         and pinned.xml_roles == current.xml_roles
         and pinned.element_id == current.element_id
+        and pinned.input_type == current.input_type
         and pinned.normalized_class_tokens == current.normalized_class_tokens
         and pinned.name_hash == current.name_hash
     )
@@ -446,7 +450,11 @@ class PasteResult:
 class DictationPaster(Protocol):
     """Protocol for focus-pinned dictation pasting."""
 
-    def pin_focused_target(self) -> PinResult:
+    def pin_focused_target(
+        self,
+        *,
+        cancel_event: threading.Event | None = None,
+    ) -> PinResult:
         """Capture and validate the currently focused editable chat target."""
         ...
 
@@ -469,9 +477,11 @@ class PortalCtrlVBackend(Protocol):
         self,
         target: PinnedPasteTarget,
         *,
+        clipboard_sha256: str,
+        clipboard_byte_len: int,
         cancel_event: threading.Event | None = None,
     ) -> PasteResult:
-        """Re-verify the pinned Orca chat target and send Ctrl+V once."""
+        """Re-verify pinned Orca chat focus + clipboard digest and send Ctrl+V once."""
         ...
 
 
@@ -481,17 +491,131 @@ WorkerRunner = Callable[
 ]
 
 
+class WorkerCancelledError(RuntimeError):
+    """Raised internally when a cancellable worker subprocess is aborted by cancel_event."""
+
+    def __init__(self, stdout: bytes = b"") -> None:
+        super().__init__("worker cancelled")
+        self.stdout = stdout
+
+
 def _default_worker_runner(
     args: list[str],
     stdin_bytes: bytes,
     timeout: float,
 ) -> subprocess.CompletedProcess[bytes]:
-    return subprocess.run(
+    return run_cancellable_worker(args, stdin_bytes, timeout)
+
+
+def run_cancellable_worker(
+    args: list[str],
+    stdin_bytes: bytes,
+    timeout: float,
+    *,
+    cancel_event: threading.Event | None = None,
+    grace_s: float = 0.35,
+) -> subprocess.CompletedProcess[bytes]:
+    """Run a helper subprocess with polling cancellation (SIGTERM -> orderly cleanup -> SIGKILL)."""
+    if cancel_event is not None and cancel_event.is_set():
+        raise WorkerCancelledError()
+
+    proc = subprocess.Popen(
         args,
-        input=stdin_bytes,
-        capture_output=True,
-        timeout=timeout,
-        check=False,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+
+    out_chunks: list[bytes] = []
+    err_chunks: list[bytes] = []
+
+    def _feed_stdin() -> None:
+        assert proc.stdin is not None
+        try:
+            if stdin_bytes:
+                proc.stdin.write(stdin_bytes)
+            proc.stdin.flush()
+        except OSError:
+            pass
+        finally:
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
+
+    def _read_pipe(stream: Any, target: list[bytes], limit: int) -> None:
+        total = 0
+        try:
+            while True:
+                chunk = stream.read(4096)
+                if not chunk:
+                    break
+                if total < limit:
+                    keep = chunk[: limit - total]
+                    target.append(keep)
+                    total += len(keep)
+        except OSError:
+            pass
+        finally:
+            try:
+                stream.close()
+            except OSError:
+                pass
+
+    t_in = threading.Thread(target=_feed_stdin, daemon=True)
+    t_out = threading.Thread(target=_read_pipe, args=(proc.stdout, out_chunks, 262144), daemon=True)
+    t_err = threading.Thread(target=_read_pipe, args=(proc.stderr, err_chunks, 16384), daemon=True)
+    t_in.start()
+    t_out.start()
+    t_err.start()
+
+    deadline = time.monotonic() + max(0.05, float(timeout))
+    cancelled = False
+    timed_out = False
+    try:
+        while proc.poll() is None:
+            if cancel_event is not None and cancel_event.is_set():
+                cancelled = True
+                break
+            if time.monotonic() >= deadline:
+                timed_out = True
+                break
+            time.sleep(0.01)
+
+        if cancelled or timed_out:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=max(0.05, float(grace_s)))
+            except subprocess.TimeoutExpired:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+                try:
+                    proc.wait(timeout=0.3)
+                except subprocess.TimeoutExpired:
+                    pass
+    finally:
+        t_in.join(timeout=0.2)
+        t_out.join(timeout=0.3)
+        t_err.join(timeout=0.3)
+
+    stdout_data = b"".join(out_chunks)
+    stderr_data = b"".join(err_chunks)
+    if cancelled:
+        raise WorkerCancelledError(stdout=stdout_data)
+    if timed_out:
+        raise subprocess.TimeoutExpired(
+            cmd=args, timeout=timeout, output=stdout_data, stderr=stderr_data
+        )
+    return subprocess.CompletedProcess(
+        args,
+        int(proc.returncode if proc.returncode is not None else 1),
+        stdout=stdout_data,
+        stderr=stderr_data,
     )
 
 
@@ -594,6 +718,7 @@ class AtspiDictationPaster:
         self._pin_timeout_s = max(0.2, float(pin_timeout_s))
         self._paste_timeout_s = max(0.2, float(paste_timeout_s))
         self._which = which_fn
+        self._custom_runner = runner
         self._runner: WorkerRunner = runner if runner is not None else _default_worker_runner
         self._lock = threading.Lock()
 
@@ -615,7 +740,10 @@ class AtspiDictationPaster:
         payload: dict[str, Any],
         *,
         timeout_s: float,
+        cancel_event: threading.Event | None = None,
     ) -> tuple[dict[str, Any] | None, str | None, str | None]:
+        if cancel_event is not None and cancel_event.is_set():
+            return None, "cancelled", ""
         python_bin = self._get_python()
         if python_bin is None:
             return None, "backend_unavailable", "AT-SPI Python runtime (PyGObject/Atspi) not found."
@@ -624,12 +752,27 @@ class AtspiDictationPaster:
 
         encoded = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         try:
-            proc = self._runner([python_bin, str(self._worker_script)], encoded, timeout_s)
+            if self._custom_runner is not None:
+                proc = self._custom_runner(
+                    [python_bin, str(self._worker_script)], encoded, timeout_s
+                )
+            else:
+                proc = run_cancellable_worker(
+                    [python_bin, str(self._worker_script)],
+                    encoded,
+                    timeout_s,
+                    cancel_event=cancel_event,
+                )
+        except WorkerCancelledError:
+            return None, "cancelled", ""
         except subprocess.TimeoutExpired:
             return None, "timeout", f"AT-SPI worker timed out after {timeout_s:.1f}s."
         except (OSError, subprocess.SubprocessError) as exc:
             safe = self._redactor.redact_text(str(exc)).text
             return None, "process_error", f"Failed executing AT-SPI worker: {safe}"
+
+        if cancel_event is not None and cancel_event.is_set():
+            return None, "cancelled", ""
 
         if proc.returncode != 0:
             raw_err = (proc.stderr or b"")[:_MAX_STDERR_BYTES].decode("utf-8", errors="replace")
@@ -650,11 +793,16 @@ class AtspiDictationPaster:
             return None, "process_error", "AT-SPI worker returned unexpected JSON type."
         return parsed, None, None
 
-    def pin_focused_target(self) -> PinResult:
+    def pin_focused_target(
+        self,
+        *,
+        cancel_event: threading.Event | None = None,
+    ) -> PinResult:
         """Inspect and pin the currently focused editable chat composer via AT-SPI."""
         data, err_reason, err_detail = self._run_worker(
             {"action": "inspect"},
             timeout_s=self._pin_timeout_s,
+            cancel_event=cancel_event,
         )
         if data is None:
             return PinResult(
@@ -672,7 +820,8 @@ class AtspiDictationPaster:
 
         raw_snap = data.get("snapshot")
         if not isinstance(raw_snap, Mapping):
-            return PinResult(pinned=None, reason="target_unavailable")
+            raw_reason = str(data.get("reason", "target_unavailable") or "target_unavailable")
+            return PinResult(pinned=None, reason=raw_reason)
 
         snapshot = TargetSnapshot.from_worker_dict(raw_snap)
         verdict = classify_paste_target(snapshot)
@@ -706,7 +855,7 @@ class AtspiDictationPaster:
         *,
         cancel_event: threading.Event | None = None,
     ) -> PasteResult:
-        """Re-verify the pinned target and insert `text` once via AT-SPI EditableText."""
+        """Re-verify the pinned target and insert `text` once via AT-SPI EditableText or portal."""
         snap = target.snapshot
         if cancel_event is not None and cancel_event.is_set():
             return PasteResult(
@@ -738,7 +887,8 @@ class AtspiDictationPaster:
         # If the pinned target does not expose AT-SPI EditableText (e.g. Chromium/Electron
         # contenteditable ProseMirror on Wayland):
         # 1. For a confirmed Orca Chat composer when the opt-in pre-enrolled RemoteDesktop
-        #    keyboard portal backend is enabled, delegate Ctrl+V without transmitting text.
+        #    keyboard portal backend is enabled, pass only the SHA-256 clipboard digest + byte
+        #    length (never transcript text) to verify clipboard integrity right before Ctrl+V.
         # 2. Otherwise, run a text-free AT-SPI focus re-check to distinguish `focus_changed`
         #    from `backend_unavailable_editable_text_unsupported`, leaving text in clipboard.
         if not snap.has_editable_text_iface:
@@ -746,12 +896,19 @@ class AtspiDictationPaster:
                 self._portal_backend is not None
                 and target.target_kind == "orca_chat_composer"
             ):
-                return self._portal_backend.paste_ctrl_v(target, cancel_event=cancel_event)
+                text_bytes = text.encode("utf-8")
+                return self._portal_backend.paste_ctrl_v(
+                    target,
+                    clipboard_sha256=hashlib.sha256(text_bytes).hexdigest(),
+                    clipboard_byte_len=len(text_bytes),
+                    cancel_event=cancel_event,
+                )
             verify_data, err_reason, err_detail = self._run_worker(
                 {"action": "inspect", "preferred_pid": snap.app_pid},
                 timeout_s=self._pin_timeout_s,
+                cancel_event=cancel_event,
             )
-            if cancel_event is not None and cancel_event.is_set():
+            if err_reason == "cancelled" or (cancel_event is not None and cancel_event.is_set()):
                 return PasteResult(
                     status="skipped",
                     reason="cancelled",
@@ -767,6 +924,14 @@ class AtspiDictationPaster:
                     target_role=snap.role,
                     target_kind=target.target_kind,
                     detail=err_detail or "",
+                )
+            if verify_data.get("reason") == "ambiguous_active_window":
+                return PasteResult(
+                    status="skipped",
+                    reason="ambiguous_active_window",
+                    target_app=snap.app_name,
+                    target_role=snap.role,
+                    target_kind=target.target_kind,
                 )
             raw_cur = verify_data.get("snapshot")
             cur_snap = (
@@ -800,7 +965,17 @@ class AtspiDictationPaster:
                 "text": text,
             },
             timeout_s=self._paste_timeout_s,
+            cancel_event=cancel_event,
         )
+        if err_reason == "cancelled":
+            return PasteResult(
+                status="skipped",
+                reason="cancelled",
+                backend="atspi_editable_text",
+                target_app=snap.app_name,
+                target_role=snap.role,
+                target_kind=target.target_kind,
+            )
         if data is None:
             return PasteResult(
                 status="failed",
@@ -836,7 +1011,12 @@ class AtspiDictationPaster:
 class DryRunDictationPaster:
     """No-op dictation paster for `--dry-run` mode (never inspects or mutates real windows)."""
 
-    def pin_focused_target(self) -> PinResult:
+    def pin_focused_target(
+        self,
+        *,
+        cancel_event: threading.Event | None = None,
+    ) -> PinResult:
+        del cancel_event
         return PinResult(pinned=None, reason="dry_run")
 
     def paste_pinned_target(

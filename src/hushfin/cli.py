@@ -161,6 +161,19 @@ def run_doctor(config: HushfinConfig) -> dict[str, Any]:
         and orca_ok
     )
 
+    atspi_avail = bool(paste_caps["atspi_available"])
+    portal_ready = bool(
+        portal_status.portal_available
+        and portal_status.keyboard_supported
+        and portal_status.enrolled
+    )
+    if atspi_avail and config.dictate_paste_portal and portal_ready:
+        effective_backend = "atspi_editable_text+wayland_remote_desktop_portal"
+    elif atspi_avail:
+        effective_backend = "atspi_editable_text"
+    else:
+        effective_backend = "none"
+
     return {
         "ok": checks_ok,
         "version": __version__,
@@ -180,14 +193,17 @@ def run_doctor(config: HushfinConfig) -> dict[str, Any]:
         "dictate_paste": {
             "dictate_auto_paste": config.dictate_auto_paste,
             "dictate_paste_portal": config.dictate_paste_portal,
-            "atspi_available": bool(paste_caps["atspi_available"]),
+            "atspi_available": atspi_avail,
             "session_type": str(paste_caps["session_type"]),
-            "supported_backend": str(paste_caps["supported_backend"]),
+            "supported_backend": effective_backend,
+            "orca_native_wayland_ready": bool(atspi_avail and portal_ready),
             "portal_available": portal_status.portal_available,
             "portal_version": portal_status.portal_version,
             "portal_keyboard_supported": portal_status.keyboard_supported,
+            "portal_has_local_token": portal_status.has_local_token,
             "portal_enrolled": portal_status.enrolled,
             "portal_permission_store_state": portal_status.permission_store_state,
+            "portal_caller_app_id": portal_status.caller_app_id,
         },
         "daemon": {
             "socket_reachable": daemon_socket_reachable,
@@ -257,6 +273,8 @@ def _print_doctor_human(report: dict[str, Any]) -> None:
         f"atspi_available={dp['atspi_available']} "
         f"portal_v={dp['portal_version']} portal_kbd={dp['portal_keyboard_supported']} "
         f"portal_enrolled={dp['portal_enrolled']} "
+        f"permission_store={dp['portal_permission_store_state']} "
+        f"orca_wayland_ready={dp['orca_native_wayland_ready']} "
         f"backend={dp['supported_backend']} session={dp['session_type']}"
     )
     dmn = report["daemon"]
@@ -797,7 +815,9 @@ def _cmd_daemon(
         audio_cues=config.audio_cues,
         audit_dictation_text=config.audit_dictation_text,
         dictate_auto_paste=config.dictate_auto_paste,
-        dictate_paste_portal=config.dictate_paste_portal and not dry_run,
+        dictate_paste_portal=(
+            config.dictate_auto_paste and config.dictate_paste_portal and not dry_run
+        ),
         orca_prompt_bridge=config.orca_prompt_bridge,
         duck_other_apps=config.duck_other_apps and not dry_run,
         duck_level_percent=config.duck_level_percent,
@@ -873,7 +893,9 @@ def _cmd_portal_paste(
             print(
                 f"Portal paste: available={status.portal_available} "
                 f"version={status.portal_version} keyboard={status.keyboard_supported} "
-                f"enrolled={status.enrolled} permission_store={status.permission_store_state}"
+                f"has_local_token={status.has_local_token} enrolled={status.enrolled} "
+                f"permission_store={status.permission_store_state} "
+                f"caller_app_id={status.caller_app_id!r}"
             )
             print(
                 f"Config opt-in: dictate_auto_paste={config.dictate_auto_paste} "
@@ -909,11 +931,16 @@ def _cmd_portal_paste(
         out = {
             "ok": True,
             "revoked": removed,
+            "gnome_permission_store_modified": False,
             "token_path": str(config.portal_paste_token_path),
             "detail": (
-                "Removed local private restore token."
+                "Removed Hushfin's local private restore token (Hushfin will no longer attempt "
+                "portal paste). GNOME's PermissionStore entry is not modified by Hushfin and "
+                "remains managed by GNOME until revoked or expired there."
                 if removed
-                else "No local restore token was stored."
+                else (
+                    "No local restore token was stored. GNOME's PermissionStore was not modified."
+                )
             ),
         }
         if as_json:

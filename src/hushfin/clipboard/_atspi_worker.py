@@ -13,6 +13,7 @@ import importlib
 import json
 import os
 import re
+import signal
 import sys
 import time
 from typing import Any
@@ -20,10 +21,11 @@ from typing import Any
 _MAX_DEPTH = 48
 _MAX_NODES = 2500
 _MAX_CHILDREN_PER_NODE = 200
-_ATSPI_METHOD_TIMEOUT_MS = 500
-_ATSPI_STARTUP_TIMEOUT_MS = 1500
+_ATSPI_METHOD_TIMEOUT_MS = 450
+_ATSPI_STARTUP_TIMEOUT_MS = 1200
 _CHROMIUM_HYDRATE_WAIT_S = 0.08
 _CHROMIUM_HYDRATE_RETRIES = 2
+_DEFAULT_INSPECT_BUDGET_S = 0.9
 
 _SAFE_CLASS_TOKEN_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,48}$")
 _TRANSIENT_CLASS_TOKENS: frozenset[str] = frozenset(
@@ -41,6 +43,7 @@ _INTERESTING_STATES: tuple[str, ...] = (
     "editable",
     "focusable",
     "focused",
+    "modal",
     "multi-line",
     "protected",
     "sensitive",
@@ -48,6 +51,30 @@ _INTERESTING_STATES: tuple[str, ...] = (
     "single-line",
     "visible",
 )
+_CONTAINER_ROLES: frozenset[str] = frozenset(
+    {"application", "frame", "window", "panel", "root pane", "document web", "scroll pane"}
+)
+_TOP_LEVEL_ROLES: frozenset[str] = frozenset({"frame", "window", "dialog", "alert"})
+_POPUP_MODAL_APPS: frozenset[str] = frozenset(
+    {
+        "gnome-shell",
+        "gcr-prompter",
+        "polkit-gnome-authentication-agent-1",
+        "xdg-desktop-portal-gnome",
+        "xdg-desktop-portal-gtk",
+    }
+)
+
+_CANCELLED = False
+
+
+def _handle_sigterm(_signum: int, _frame: Any) -> None:
+    global _CANCELLED
+    _CANCELLED = True
+
+
+def _is_cancelled() -> bool:
+    return _CANCELLED
 
 
 def _attempt(fn: Any, fallback: Any = None) -> Any:
@@ -189,6 +216,8 @@ def _iter_desktop_apps(desktop: Any, preferred_pid: int | None = None) -> list[A
     count = int(_attempt(desktop.get_child_count, 0))
     apps: list[Any] = []
     for idx in range(min(count, 256)):
+        if _is_cancelled():
+            break
         app = _attempt(lambda i=idx: desktop.get_child_at_index(i))
         if app is not None:
             apps.append(app)
@@ -206,41 +235,183 @@ def _iter_desktop_apps(desktop: Any, preferred_pid: int | None = None) -> list[A
     return apps
 
 
-def _find_active_window(
+def _find_unique_active_window(
     atspi: Any,
     desktop: Any,
     *,
     preferred_pid: int | None = None,
-) -> tuple[Any | None, Any | None, int]:
+    deadline: float | None = None,
+) -> tuple[Any | None, Any | None, int, str]:
+    """Scan all desktop apps and return a single unambiguous active window or fail closed."""
+    active_windows: list[tuple[Any, Any, int]] = []
+    modal_blocker = False
+
     for app in _iter_desktop_apps(desktop, preferred_pid=preferred_pid):
+        if _is_cancelled():
+            return None, None, -1, "cancelled"
+        if deadline is not None and time.monotonic() >= deadline:
+            return None, None, -1, "timeout"
+        app_name = str(_attempt(app.get_name, "") or "").strip().lower()
         win_count = int(_attempt(app.get_child_count, 0))
         for win_idx in range(min(win_count, 64)):
+            if _is_cancelled():
+                return None, None, -1, "cancelled"
             win = _attempt(lambda a=app, idx=win_idx: a.get_child_at_index(idx))
             if win is None:
                 continue
-            if _has_state(win, atspi.StateType.ACTIVE):
-                return app, win, win_idx
-    return None, None, -1
+            role = str(_attempt(win.get_role_name, "") or "").strip().lower()
+            is_active = _has_state(win, atspi.StateType.ACTIVE)
+            if is_active:
+                active_windows.append((app, win, win_idx))
+                if len(active_windows) > 1:
+                    return None, None, -1, "ambiguous_active_window"
+            # Detect showing modal dialogs / system prompts even if ACTIVE lags on Electron.
+            is_showing = _has_state(win, atspi.StateType.SHOWING)
+            is_modal = _has_state(win, atspi.StateType.MODAL)
+            if is_showing and (
+                (role in ("dialog", "alert") and (is_modal or is_active))
+                or (app_name in _POPUP_MODAL_APPS and role in ("dialog", "alert", "frame"))
+            ):
+                if not is_active:
+                    modal_blocker = True
+
+    if not active_windows:
+        return None, None, -1, "target_unavailable"
+    if modal_blocker:
+        return None, None, -1, "ambiguous_active_window"
+
+    app, win, win_idx = active_windows[0]
+    # Also ensure the active app itself does not have a second showing modal/dialog popup.
+    win_count = int(_attempt(app.get_child_count, 0))
+    for other_idx in range(min(win_count, 64)):
+        if other_idx == win_idx:
+            continue
+        other = _attempt(lambda a=app, idx=other_idx: a.get_child_at_index(idx))
+        if other is None:
+            continue
+        other_role = str(_attempt(other.get_role_name, "") or "").strip().lower()
+        if _has_state(other, atspi.StateType.SHOWING) and (
+            other_role in ("dialog", "alert")
+            or _has_state(other, atspi.StateType.MODAL)
+            or _has_state(other, atspi.StateType.ACTIVE)
+        ):
+            return None, None, -1, "ambiguous_active_window"
+
+    return app, win, win_idx, "ok"
 
 
-def _hydrate_chromium_if_needed(app: Any, window: Any) -> None:
+def _is_chromium_app(app: Any) -> bool:
     toolkit = str(_attempt(app.get_toolkit_name, "") or "").lower()
-    if "chromium" not in toolkit and str(_attempt(app.get_name, "") or "").lower() != "orca-ide":
-        return
-    for _ in range(_CHROMIUM_HYDRATE_RETRIES):
-        cc = int(_attempt(window.get_child_count, 0))
-        if cc <= 0:
-            return
-        first = _attempt(lambda: window.get_child_at_index(0))
-        if first is not None:
-            return
-        time.sleep(_CHROMIUM_HYDRATE_WAIT_S)
+    app_name = str(_attempt(app.get_name, "") or "").strip().lower()
+    return "chromium" in toolkit or app_name in {"orca-ide", "chromium", "chat-on-steroids"}
 
 
-def _find_focused_descendant(
+def _find_document_web(node: Any, *, max_depth: int = 14, deadline: float | None = None) -> Any:
+    """Locate the first showing Chromium `document web` node quickly."""
+    if node is None or max_depth < 0 or _is_cancelled():
+        return None
+    if deadline is not None and time.monotonic() >= deadline:
+        return None
+    role = str(_attempt(node.get_role_name, "") or "").strip().lower()
+    if role == "document web":
+        return node
+    cc = int(_attempt(node.get_child_count, 0))
+    for idx in range(min(cc, 32)):
+        child = _attempt(lambda n=node, i=idx: n.get_child_at_index(i))
+        if child is None:
+            continue
+        found = _find_document_web(child, max_depth=max_depth - 1, deadline=deadline)
+        if found is not None:
+            return found
+    return None
+
+
+def _reconstruct_path_and_ancestors(
+    node: Any,
+    window_index: int,
+) -> tuple[list[int], list[str], list[str]]:
+    """Reconstruct `(node_path, ancestor_roles, ancestor_class_tokens)` upward from a leaf node."""
+    path: list[int] = []
+    anc_roles: list[str] = []
+    anc_classes: list[str] = []
+    cur = node
+    for _ in range(_MAX_DEPTH + 12):
+        if cur is None:
+            break
+        role = str(_attempt(cur.get_role_name, "") or "").strip().lower()
+        if role == "application":
+            break
+        idx = int(_attempt(cur.get_index_in_parent, -1))
+        if role in _TOP_LEVEL_ROLES:
+            path.append(window_index if idx < 0 else idx)
+            break
+        path.append(idx)
+        parent = _attempt(cur.get_parent)
+        if parent is not None:
+            p_role = str(_attempt(parent.get_role_name, "") or "").strip().lower()
+            if p_role and p_role != "application":
+                anc_roles.append(p_role)
+                p_attrs = _attempt(parent.get_attributes, {}) or {}
+                p_tokens, _ = _extract_class_tokens(str(p_attrs.get("class", "") or ""))
+                for tok in p_tokens:
+                    if tok not in anc_classes:
+                        anc_classes.append(tok)
+        cur = parent
+    path.reverse()
+    anc_roles.reverse()
+    anc_classes.reverse()
+    return path, anc_roles[-16:], anc_classes[-24:]
+
+
+def _find_focused_via_collection(
+    atspi: Any,
+    root: Any,
+    window_index: int,
+) -> tuple[Any | None, list[int], list[str], list[str]]:
+    """Use AT-SPI Collection.get_matches(FOCUSED) for O(1) focused-node lookup in large DOMs."""
+    col = _attempt(root.get_collection_iface)
+    if col is None:
+        return None, [], [], []
+    try:
+        state_set = atspi.StateSet()
+        state_set.add(atspi.StateType.FOCUSED)
+        match_all = atspi.CollectionMatchType.ALL
+        rule = atspi.MatchRule.new(
+            state_set,
+            match_all,
+            {},
+            match_all,
+            [],
+            match_all,
+            [],
+            match_all,
+            False,
+        )
+        matches = col.get_matches(rule, atspi.CollectionSortOrder.CANONICAL, 10, True) or []
+    except Exception:
+        return None, [], [], []
+    if not matches:
+        return None, [], [], []
+
+    # Prefer the deepest/most specific non-container focused element (e.g. `entry` over `document`).
+    chosen = None
+    for cand in reversed(matches):
+        c_role = str(_attempt(cand.get_role_name, "") or "").strip().lower()
+        if c_role and c_role not in _CONTAINER_ROLES:
+            chosen = cand
+            break
+    if chosen is None:
+        chosen = matches[-1]
+    path, anc_roles, anc_classes = _reconstruct_path_and_ancestors(chosen, window_index)
+    return chosen, path, anc_roles, anc_classes
+
+
+def _find_focused_dfs(
     atspi: Any,
     window: Any,
     window_index: int,
+    *,
+    deadline: float | None = None,
 ) -> tuple[Any | None, list[int], list[str], list[str]]:
     budget = [_MAX_NODES]
     best: tuple[Any | None, list[int], list[str], list[str]] = (None, [], [], [])
@@ -253,13 +424,26 @@ def _find_focused_descendant(
         depth: int,
     ) -> bool:
         nonlocal best
-        if node is None or depth > _MAX_DEPTH or budget[0] <= 0:
+        if node is None or depth > _MAX_DEPTH or budget[0] <= 0 or _is_cancelled():
+            return False
+        if deadline is not None and time.monotonic() >= deadline:
             return False
         budget[0] -= 1
 
+        attrs = _attempt(node.get_attributes, {}) or {}
+        if depth > 0 and str(attrs.get("hidden", "")).lower() == "true":
+            return False
         is_focused = _has_state(node, atspi.StateType.FOCUSED)
         role = str(_attempt(node.get_role_name, "") or "").strip().lower()
-        attrs = _attempt(node.get_attributes, {}) or {}
+        # Prune non-showing leaf/subtree containers outside the root frame.
+        if (
+            depth > 1
+            and not is_focused
+            and role not in ("panel", "filler", "scroll pane", "document web")
+            and not _has_state(node, atspi.StateType.SHOWING)
+        ):
+            return False
+
         raw_class = str(attrs.get("class", "") or "")
         class_tokens, _ = _extract_class_tokens(raw_class)
 
@@ -274,7 +458,19 @@ def _find_focused_descendant(
             next_classes = next_classes[-32:]
 
         cc = int(_attempt(node.get_child_count, 0))
-        for idx in range(min(cc, _MAX_CHILDREN_PER_NODE)):
+        if cc <= 0:
+            return is_focused and best[0] is not None
+
+        # Traverse large child lists tail-first so bottom-of-DOM chat composers are reached before
+        # long chat history fills the node budget.
+        if cc > 20:
+            indices = list(range(cc - 1, max(-1, cc - _MAX_CHILDREN_PER_NODE - 1), -1))
+        else:
+            indices = list(range(cc))
+
+        for idx in indices:
+            if _is_cancelled() or (deadline is not None and time.monotonic() >= deadline):
+                return False
             child = _attempt(lambda n=node, i=idx: n.get_child_at_index(i))
             if child is None:
                 continue
@@ -286,22 +482,74 @@ def _find_focused_descendant(
     return best
 
 
+def _find_focused_in_window(
+    atspi: Any,
+    app: Any,
+    window: Any,
+    window_index: int,
+    *,
+    deadline: float,
+) -> tuple[Any | None, list[int], list[str], list[str]]:
+    is_chromium = _is_chromium_app(app)
+    attempts = (_CHROMIUM_HYDRATE_RETRIES + 1) if is_chromium else 1
+
+    last_result: tuple[Any | None, list[int], list[str], list[str]] = (None, [], [], [])
+    for attempt_idx in range(attempts):
+        if _is_cancelled() or time.monotonic() >= deadline:
+            break
+        # Hydrate Electron RootView if child[0] is temporarily None.
+        if is_chromium and int(_attempt(window.get_child_count, 0)) > 0:
+            if _attempt(lambda: window.get_child_at_index(0)) is None:
+                if attempt_idx + 1 < attempts and time.monotonic() < deadline:
+                    time.sleep(min(_CHROMIUM_HYDRATE_WAIT_S, max(0.0, deadline - time.monotonic())))
+                continue
+
+        # Fast path: AT-SPI Collection on `document web` (or root window).
+        doc = _find_document_web(window, deadline=deadline) if is_chromium else None
+        if doc is not None:
+            # Touch child count to trigger lazy Chromium DOM AX hydration if needed.
+            _attempt(doc.get_child_count, 0)
+            col_res = _find_focused_via_collection(atspi, doc, window_index)
+            if col_res[0] is not None:
+                last_result = col_res
+                role = str(_attempt(col_res[0].get_role_name, "") or "").strip().lower()
+                if role not in _CONTAINER_ROLES:
+                    return col_res
+
+        dfs_res = _find_focused_dfs(atspi, window, window_index, deadline=deadline)
+        if dfs_res[0] is not None:
+            last_result = dfs_res
+            role = str(_attempt(dfs_res[0].get_role_name, "") or "").strip().lower()
+            if role not in _CONTAINER_ROLES or not is_chromium:
+                return dfs_res
+
+        if attempt_idx + 1 < attempts and time.monotonic() < deadline:
+            time.sleep(min(_CHROMIUM_HYDRATE_WAIT_S, max(0.0, deadline - time.monotonic())))
+
+    return last_result
+
+
 def _inspect_active_target(
     atspi: Any,
     *,
     preferred_pid: int | None = None,
-) -> tuple[dict[str, Any] | None, Any | None]:
+    budget_s: float = _DEFAULT_INSPECT_BUDGET_S,
+) -> tuple[dict[str, Any] | None, Any | None, str]:
+    deadline = time.monotonic() + max(0.15, float(budget_s))
     desktop = _attempt(lambda: atspi.get_desktop(0))
     if desktop is None:
-        return None, None
-    app, window, window_index = _find_active_window(atspi, desktop, preferred_pid=preferred_pid)
-    if app is None or window is None:
-        return None, None
-
-    _hydrate_chromium_if_needed(app, window)
-    node, node_path, ancestor_roles, ancestor_classes = _find_focused_descendant(
-        atspi, window, window_index
+        return None, None, "target_unavailable"
+    app, window, window_index, reason = _find_unique_active_window(
+        atspi, desktop, preferred_pid=preferred_pid, deadline=deadline
     )
+    if app is None or window is None:
+        return None, None, reason
+
+    node, node_path, ancestor_roles, ancestor_classes = _find_focused_in_window(
+        atspi, app, window, window_index, deadline=deadline
+    )
+    if _is_cancelled():
+        return None, None, "cancelled"
 
     app_name = str(_attempt(app.get_name, "") or "").strip()
     app_pid = int(_attempt(app.get_process_id, -1))
@@ -336,6 +584,7 @@ def _inspect_active_target(
                 "has_editable_text_iface": False,
             },
             None,
+            "ok",
         )
 
     states = _state_names(node)
@@ -346,7 +595,8 @@ def _inspect_active_target(
     interfaces_raw = _attempt(node.get_interfaces, ()) or ()
     interfaces = sorted(str(item) for item in interfaces_raw)
     has_editable = _attempt(node.get_editable_text_iface) is not None
-    input_type = str(attrs.get("text-input-type", "") or attrs.get("type", "") or "").strip()
+    raw_input_type = attrs.get("text-input-type", "") or attrs.get("type", "") or ""
+    input_type = str(raw_input_type).strip().lower()
     element_id = str(attrs.get("id", "") or "").strip()[:64]
     tag = str(attrs.get("tag", "") or "").strip().lower()
     xml_roles = str(attrs.get("xml-roles", "") or "").strip().lower()
@@ -376,7 +626,7 @@ def _inspect_active_target(
         "name_hints": _compute_text_hints(accessible_name, window_title, states),
         "has_editable_text_iface": has_editable,
     }
-    return snapshot, node
+    return snapshot, node, "ok"
 
 
 def _snapshots_match(pinned: dict[str, Any], current: dict[str, Any] | None) -> bool:
@@ -402,6 +652,8 @@ def _snapshots_match(pinned: dict[str, Any], current: dict[str, Any] | None) -> 
         return False
     if str(pinned.get("element_id", "")) != str(current.get("element_id", "")):
         return False
+    if str(pinned.get("input_type", "")).lower() != str(current.get("input_type", "")).lower():
+        return False
     if list(pinned.get("normalized_class_tokens", [])) != list(
         current.get("normalized_class_tokens", [])
     ):
@@ -418,6 +670,13 @@ def _snapshots_match(pinned: dict[str, Any], current: dict[str, Any] | None) -> 
 
 
 def _insert_editable_text(atspi: Any, node: Any, value: str) -> dict[str, Any]:
+    if _is_cancelled():
+        return {
+            "ok": False,
+            "status": "skipped",
+            "reason": "cancelled",
+            "backend": "atspi_editable_text",
+        }
     if not _has_state(node, atspi.StateType.EDITABLE):
         return {
             "ok": False,
@@ -483,6 +742,14 @@ def _insert_editable_text(atspi: Any, node: Any, value: str) -> dict[str, Any]:
             }
         start = end = caret
 
+    if _is_cancelled():
+        return {
+            "ok": False,
+            "status": "skipped",
+            "reason": "cancelled",
+            "backend": "atspi_editable_text",
+        }
+
     replaced_selection = end > start
     char_len = len(value)
     byte_len = len(value.encode("utf-8"))
@@ -543,6 +810,7 @@ def _insert_editable_text(atspi: Any, node: Any, value: str) -> dict[str, Any]:
 
 
 def main() -> int:
+    signal.signal(signal.SIGTERM, _handle_sigterm)
     raw_in = sys.stdin.read()
     try:
         request = json.loads(raw_in) if raw_in.strip() else {}
@@ -586,11 +854,9 @@ def main() -> int:
     if action == "inspect":
         preferred_pid_raw = request.get("preferred_pid")
         preferred_pid = int(preferred_pid_raw) if isinstance(preferred_pid_raw, int) else None
-        snapshot, _node = _inspect_active_target(atspi, preferred_pid=preferred_pid)
+        snapshot, _node, reason = _inspect_active_target(atspi, preferred_pid=preferred_pid)
         if snapshot is None:
-            sys.stdout.write(
-                json.dumps({"ok": True, "snapshot": None, "reason": "target_unavailable"})
-            )
+            sys.stdout.write(json.dumps({"ok": True, "snapshot": None, "reason": reason}))
             return 0
         sys.stdout.write(json.dumps({"ok": True, "snapshot": snapshot, "reason": "ok"}))
         return 0
@@ -611,7 +877,33 @@ def main() -> int:
             return 0
 
         preferred_pid = pinned.get("app_pid") if isinstance(pinned.get("app_pid"), int) else None
-        current, node = _inspect_active_target(atspi, preferred_pid=preferred_pid)
+        current, node, inspect_reason = _inspect_active_target(
+            atspi, preferred_pid=preferred_pid
+        )
+        if inspect_reason == "cancelled":
+            sys.stdout.write(
+                json.dumps(
+                    {
+                        "ok": False,
+                        "status": "skipped",
+                        "reason": "cancelled",
+                        "backend": "atspi_editable_text",
+                    }
+                )
+            )
+            return 0
+        if inspect_reason == "ambiguous_active_window":
+            sys.stdout.write(
+                json.dumps(
+                    {
+                        "ok": False,
+                        "status": "skipped",
+                        "reason": "ambiguous_active_window",
+                        "backend": "atspi_editable_text",
+                    }
+                )
+            )
+            return 0
         if node is None or not _snapshots_match(pinned, current):
             sys.stdout.write(
                 json.dumps(

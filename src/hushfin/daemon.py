@@ -627,12 +627,40 @@ class HushfinDaemon:
             extra=self.status_dict(),
         )
 
-    def _pin_dictate_target(self, gen: int, pin_ready: threading.Event | None) -> None:
-        """Pin the focused editable chat target at dictation-finish time (fail-safe)."""
+    def _call_pin_focused_target(
+        self,
+        paster: DictationPaster,
+        cancel_ev: threading.Event | None,
+    ) -> PinResult:
+        pin_fn = paster.pin_focused_target
+        params: Mapping[str, inspect.Parameter]
+        try:
+            params = inspect.signature(pin_fn).parameters
+        except (TypeError, ValueError):
+            params = {}
+        supports_cancel = "cancel_event" in params or any(
+            param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values()
+        )
+        if supports_cancel:
+            return pin_fn(cancel_event=cancel_ev)
+        return pin_fn()
+
+    def _pin_dictate_target(
+        self,
+        gen: int,
+        pin_ready: threading.Event | None,
+        cancel_ev: threading.Event | None = None,
+    ) -> None:
+        """Pin the focused editable chat target at dictation-finish time off the socket thread."""
         if pin_ready is None:
             return
         try:
-            if not self._is_current_gen(gen) or not self._dictate_auto_paste or self._dry_run:
+            if (
+                (cancel_ev is not None and cancel_ev.is_set())
+                or not self._is_current_gen(gen)
+                or not self._dictate_auto_paste
+                or self._dry_run
+            ):
                 return
             paster = self._paster
             if paster is None:
@@ -643,7 +671,7 @@ class HushfinDaemon:
                 )
             else:
                 try:
-                    pin_res = paster.pin_focused_target()
+                    pin_res = self._call_pin_focused_target(paster, cancel_ev)
                 except Exception as exc:
                     safe_err = self._redactor.redact_text(str(exc)).text
                     pin_res = PinResult(
@@ -651,6 +679,8 @@ class HushfinDaemon:
                         reason="process_error",
                         detail=f"Target pin failed: {safe_err}",
                     )
+            if cancel_ev is not None and cancel_ev.is_set():
+                return
             with self._lock:
                 if (
                     self._turn_generation == gen
@@ -660,6 +690,14 @@ class HushfinDaemon:
                     self._dictate_pin_result = pin_res
         finally:
             pin_ready.set()
+
+    def wait_for_dictate_pin(self, timeout: float = 2.0) -> bool:
+        """Wait until the active turn's stop-time target pin completes (useful for tests)."""
+        with self._lock:
+            pin_ready = self._dictate_pin_ready
+        if pin_ready is None:
+            return True
+        return pin_ready.wait(timeout=max(0.05, float(timeout)))
 
     def _stop_listening_and_process(
         self,
@@ -677,6 +715,7 @@ class HushfinDaemon:
                 )
             gen = self._turn_generation
             stop_ev = self._capture_stop_event
+            cancel_ev = self._cancel_event
             active_mode = self._active_mode or requested_mode
             pin_ready = (
                 self._dictate_pin_ready
@@ -688,8 +727,16 @@ class HushfinDaemon:
         if stop_ev is not None:
             stop_ev.set()
         self._cues.play("send_done")
+        # Offload AT-SPI pinning off the single-threaded ControlSocketServer selector so
+        # STOP/CANCEL/SIGUSR1/STATUS remain < 50 ms responsive while focus is pinned promptly.
         if active_mode == "dictate" and pin_ready is not None:
-            self._pin_dictate_target(gen, pin_ready)
+            pin_thread = threading.Thread(
+                target=self._pin_dictate_target,
+                args=(gen, pin_ready, cancel_ev),
+                name=f"hushfin-pin-{gen}",
+                daemon=True,
+            )
+            pin_thread.start()
         return ControlResponse(
             ok=True,
             command=canonical_cmd,
@@ -838,7 +885,7 @@ class HushfinDaemon:
                 if auto_stopped:
                     self._cues.play("send_done")
                     if mode == "dictate" and auto_pin_ready is not None:
-                        self._pin_dictate_target(gen, auto_pin_ready)
+                        self._pin_dictate_target(gen, auto_pin_ready, cancel_ev)
 
                 transcript = self._stt.transcribe(
                     pcm,

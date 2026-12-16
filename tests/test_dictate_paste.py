@@ -865,8 +865,9 @@ def test_daemon_dictate_auto_paste_skips_when_focus_changes_during_stt(tmp_path:
 
     assert daemon.handle_toggle("dictate").ok is True
     assert audio.capture_started.wait(timeout=1.0) is True
-    # Stop dictation -> pins Orca Chat composer synchronously!
+    # Stop dictation -> triggers stop-time pin off the control socket thread!
     assert daemon.handle_toggle("dictate").ok is True
+    assert daemon.wait_for_dictate_pin(timeout=1.0) is True
     assert paster.pin_calls == 1
     assert stt.entered.wait(timeout=1.0) is True
 

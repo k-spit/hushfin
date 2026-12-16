@@ -20,8 +20,10 @@ from hushfin.clipboard.paste import (
     PasteResult,
     PasteStatus,
     PinnedPasteTarget,
+    WorkerCancelledError,
     WorkerRunner,
     _default_worker_runner,
+    run_cancellable_worker,
 )
 from hushfin.config import default_portal_paste_token_path
 from hushfin.interfaces import Redactor
@@ -35,10 +37,12 @@ class PortalTokenStoreError(RuntimeError):
     """Raised when reading/writing the private portal restore token fails closed."""
 
 
-def _scrub_secret_token(text: str, token: str | None) -> str:
-    if not text or not token:
-        return text
-    return text.replace(token, "[REDACTED:PORTAL_TOKEN]")
+def _scrub_secrets(text: str, *secrets_to_scrub: str | None) -> str:
+    cleaned = text
+    for secret in secrets_to_scrub:
+        if secret and secret in cleaned:
+            cleaned = cleaned.replace(secret, "[REDACTED:PORTAL_SECRET]")
+    return cleaned
 
 
 class PortalTokenStore:
@@ -120,7 +124,7 @@ class PortalTokenStore:
             return None
         return token.strip()
 
-    def write_token(self, restore_token: str) -> None:
+    def write_token(self, restore_token: str, *, caller_app_id: str = "") -> None:
         """Atomically persist `restore_token` with `0600` permissions (refusing symlinks)."""
         cleaned = restore_token.strip()
         if not cleaned:
@@ -138,6 +142,7 @@ class PortalTokenStore:
                 "version": 1,
                 "portal": "org.freedesktop.portal.RemoteDesktop",
                 "devices": "keyboard_only",
+                "caller_app_id": caller_app_id,
                 "restore_token": cleaned,
                 "updated_at": datetime.now(UTC).isoformat(),
             },
@@ -194,6 +199,8 @@ class PortalPasteStatus:
     enrolled: bool
     permission_store_state: str
     token_path: str
+    has_local_token: bool = False
+    caller_app_id: str = ""
     detail: str = ""
 
     def to_dict(self) -> dict[str, Any]:
@@ -201,8 +208,10 @@ class PortalPasteStatus:
             "portal_available": self.portal_available,
             "portal_version": self.portal_version,
             "keyboard_supported": self.keyboard_supported,
+            "has_local_token": self.has_local_token,
             "enrolled": self.enrolled,
             "permission_store_state": self.permission_store_state,
+            "caller_app_id": self.caller_app_id,
             "token_path": self.token_path,
             "detail": self.detail,
         }
@@ -216,6 +225,7 @@ class PortalEnrollmentResult:
     enrolled: bool
     reason: str
     devices: int = 0
+    caller_app_id: str = ""
     token_path: str = ""
     detail: str = ""
 
@@ -225,6 +235,7 @@ class PortalEnrollmentResult:
             "enrolled": self.enrolled,
             "reason": self.reason,
             "devices": self.devices,
+            "caller_app_id": self.caller_app_id,
             "token_path": self.token_path,
             "detail": self.detail,
         }
@@ -236,7 +247,7 @@ def resolve_portal_python(
     which_fn: Callable[[str], str | None] = shutil.which,
     runner: WorkerRunner = _default_worker_runner,
 ) -> str | None:
-    """Locate a Python interpreter capable of importing `gi.repository.Gio` and `GLib`."""
+    """Locate a Python interpreter capable of importing Gio, GLib, AND Atspi 2.0."""
     candidates: list[str] = []
     if configured_python and configured_python.strip():
         candidates.append(configured_python.strip())
@@ -247,8 +258,11 @@ def resolve_portal_python(
 
     probe_code = (
         "import importlib, sys; "
+        "gi = importlib.import_module('gi'); "
+        "gi.require_version('Atspi', '2.0'); "
         "importlib.import_module('gi.repository.Gio'); "
         "importlib.import_module('gi.repository.GLib'); "
+        "importlib.import_module('gi.repository.Atspi'); "
         "sys.stdout.write('ok')"
     )
     for python_bin in candidates:
@@ -290,6 +304,7 @@ class RemoteDesktopPortalBackend:
         self._start_timeout_s = max(0.2, float(start_timeout_s))
         self._paste_timeout_s = max(0.5, float(paste_timeout_s))
         self._which = which_fn
+        self._custom_runner = runner
         self._runner: WorkerRunner = runner if runner is not None else _default_worker_runner
         self._lock = threading.Lock()
 
@@ -310,8 +325,8 @@ class RemoteDesktopPortalBackend:
             self._python_checked = True
             return resolved
 
-    def _safe_detail(self, raw: str, token: str | None = None) -> str:
-        scrubbed = _scrub_secret_token(raw, token)
+    def _safe_detail(self, raw: str, *secrets_to_scrub: str | None) -> str:
+        scrubbed = _scrub_secrets(raw, *secrets_to_scrub)
         return self._redactor.redact_text(scrubbed).text
 
     def _run_worker(
@@ -319,21 +334,46 @@ class RemoteDesktopPortalBackend:
         payload: dict[str, Any],
         *,
         timeout_s: float,
-        secret_token: str | None = None,
+        cancel_event: threading.Event | None = None,
+        secrets_to_scrub: tuple[str | None, ...] = (),
     ) -> tuple[dict[str, Any] | None, str | None, str | None]:
+        if cancel_event is not None and cancel_event.is_set():
+            return None, "cancelled", ""
         python_bin = self._get_python()
         if python_bin is None:
             return (
                 None,
                 "portal_unavailable",
-                "Python runtime with PyGObject Gio/GLib not found.",
+                "Python runtime with PyGObject Gio/GLib/Atspi not found.",
             )
         if not self._worker_script.is_file():
             return None, "portal_unavailable", "Portal worker script is missing."
 
         encoded = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         try:
-            proc = self._runner([python_bin, str(self._worker_script)], encoded, timeout_s)
+            if self._custom_runner is not None:
+                proc = self._custom_runner(
+                    [python_bin, str(self._worker_script)], encoded, timeout_s
+                )
+            else:
+                proc = run_cancellable_worker(
+                    [python_bin, str(self._worker_script)],
+                    encoded,
+                    timeout_s,
+                    cancel_event=cancel_event,
+                )
+        except WorkerCancelledError as exc:
+            # Preserve any rotated token if the worker flushed clean JSON during orderly SIGTERM.
+            partial: dict[str, Any] | None = None
+            raw_partial = (exc.stdout or b"").decode("utf-8", errors="replace").strip()
+            if raw_partial:
+                try:
+                    parsed_partial = json.loads(raw_partial)
+                    if isinstance(parsed_partial, dict):
+                        partial = parsed_partial
+                except json.JSONDecodeError:
+                    partial = None
+            return partial, "cancelled", ""
         except subprocess.TimeoutExpired:
             return (
                 None,
@@ -344,12 +384,12 @@ class RemoteDesktopPortalBackend:
             return (
                 None,
                 "process_error",
-                f"Failed executing portal worker: {self._safe_detail(str(exc), secret_token)}",
+                f"Failed executing portal worker: {self._safe_detail(str(exc), *secrets_to_scrub)}",
             )
 
         if proc.returncode != 0:
             raw_err = (proc.stderr or b"")[:_MAX_STDERR_BYTES].decode("utf-8", errors="replace")
-            safe_err = self._safe_detail(raw_err.strip(), secret_token)
+            safe_err = self._safe_detail(raw_err.strip(), *secrets_to_scrub)
             detail = f"Portal worker exited with status {proc.returncode}"
             if safe_err:
                 detail = f"{detail}: {safe_err}"
@@ -369,36 +409,43 @@ class RemoteDesktopPortalBackend:
     def probe_status(self) -> PortalPasteStatus:
         """Strictly read-only status probe (never opens a GNOME dialog or modifies permissions)."""
         saved_token = self._store.read_token()
-        enrolled = saved_token is not None
+        has_local_token = saved_token is not None
         payload: dict[str, Any] = {"action": "probe"}
         if saved_token is not None:
             payload["restore_token"] = saved_token
         data, err_reason, err_detail = self._run_worker(
             payload,
             timeout_s=2.0,
-            secret_token=saved_token,
+            secrets_to_scrub=(saved_token,),
         )
         if data is None:
             return PortalPasteStatus(
                 portal_available=False,
                 portal_version=None,
                 keyboard_supported=False,
-                enrolled=enrolled,
-                permission_store_state="unknown" if enrolled else "not_enrolled",
+                has_local_token=has_local_token,
+                enrolled=False,
+                permission_store_state="unknown" if has_local_token else "not_enrolled",
                 token_path=str(self._store.path),
                 detail=err_detail or err_reason or "",
             )
 
         version_raw = data.get("portal_version")
         version = int(version_raw) if isinstance(version_raw, int) else None
+        perm_state = str(
+            data.get("permission_store_state", "unknown" if has_local_token else "not_enrolled")
+        )
+        # Truthful enrollment: requires BOTH a local private token AND a valid PermissionStore
+        # entry matching this caller's app_id.
+        effective_enrolled = bool(has_local_token and perm_state == "valid")
         return PortalPasteStatus(
             portal_available=bool(data.get("portal_available", False)),
             portal_version=version,
             keyboard_supported=bool(data.get("keyboard_supported", False)),
-            enrolled=enrolled,
-            permission_store_state=str(
-                data.get("permission_store_state", "unknown" if enrolled else "not_enrolled")
-            ),
+            has_local_token=has_local_token,
+            enrolled=effective_enrolled,
+            permission_store_state=perm_state,
+            caller_app_id=str(data.get("caller_app_id", "") or ""),
             token_path=str(self._store.path),
             detail=self._safe_detail(str(data.get("detail", "")), saved_token),
         )
@@ -426,16 +473,18 @@ class RemoteDesktopPortalBackend:
                 pass
 
         token = str(data.get("restore_token", "") or "").strip()
+        caller_app_id = str(data.get("caller_app_id", "") or "")
         devices = int(data.get("devices", 0) or 0) if isinstance(data.get("devices"), int) else 0
         if bool(data.get("ok")) and bool(data.get("enrolled")) and token:
             try:
-                self._store.write_token(token)
+                self._store.write_token(token, caller_app_id=caller_app_id)
             except PortalTokenStoreError as exc:
                 return PortalEnrollmentResult(
                     ok=False,
                     enrolled=False,
                     reason="token_store_error",
                     devices=devices,
+                    caller_app_id=caller_app_id,
                     token_path=str(self._store.path),
                     detail=self._safe_detail(str(exc), token),
                 )
@@ -444,6 +493,7 @@ class RemoteDesktopPortalBackend:
                 enrolled=True,
                 reason="enrolled",
                 devices=devices,
+                caller_app_id=caller_app_id,
                 token_path=str(self._store.path),
                 detail=(
                     "Saved keyboard-only GNOME Remote Desktop restore token privately (0600). "
@@ -457,18 +507,21 @@ class RemoteDesktopPortalBackend:
             enrolled=False,
             reason=str(data.get("reason", "portal_error")),
             devices=devices,
+            caller_app_id=caller_app_id,
             token_path=str(self._store.path),
             detail=self._safe_detail(str(data.get("detail", "")), token),
         )
 
     def revoke(self) -> bool:
-        """Delete Hushfin's local private restore token (honors local revocation)."""
+        """Delete Hushfin's local private restore token (does not mutate GNOME PermissionStore)."""
         return self._store.delete_token()
 
     def paste_ctrl_v(
         self,
         target: PinnedPasteTarget,
         *,
+        clipboard_sha256: str,
+        clipboard_byte_len: int,
         cancel_event: threading.Event | None = None,
     ) -> PasteResult:
         """Send Ctrl+V once into a confirmed pinned Orca Chat composer via pre-enrolled portal."""
@@ -488,6 +541,16 @@ class RemoteDesktopPortalBackend:
                 status="skipped",
                 reason="portal_target_not_orca_chat",
                 backend="none",
+                target_app=snap.app_name,
+                target_role=snap.role,
+                target_kind=target.target_kind,
+            )
+
+        if not clipboard_sha256 or clipboard_byte_len <= 0:
+            return PasteResult(
+                status="skipped",
+                reason="clipboard_unverified",
+                backend="wayland_remote_desktop_portal",
                 target_app=snap.app_name,
                 target_role=snap.role,
                 target_kind=target.target_kind,
@@ -523,11 +586,42 @@ class RemoteDesktopPortalBackend:
                 "action": "paste_ctrl_v",
                 "pinned": snap.to_pin_dict(),
                 "restore_token": saved_token,
+                "clipboard_sha256": clipboard_sha256,
+                "clipboard_byte_len": clipboard_byte_len,
                 "start_timeout_s": self._start_timeout_s,
             },
             timeout_s=max(self._paste_timeout_s, self._start_timeout_s + 1.5),
-            secret_token=saved_token,
+            cancel_event=cancel_event,
+            secrets_to_scrub=(saved_token, clipboard_sha256),
         )
+
+        # Rotate token even if cancelled after Start already rotated it in PermissionStore.
+        rotated_token = (
+            str(data.get("new_restore_token", "") or "").strip()
+            if isinstance(data, dict)
+            else ""
+        )
+        if rotated_token and rotated_token != saved_token:
+            try:
+                self._store.write_token(rotated_token)
+            except PortalTokenStoreError:
+                pass
+        elif isinstance(data, dict) and data.get("invalidate_token"):
+            try:
+                self._store.delete_token()
+            except PortalTokenStoreError:
+                pass
+
+        if err_reason == "cancelled" or (cancel_event is not None and cancel_event.is_set()):
+            return PasteResult(
+                status="skipped",
+                reason="cancelled",
+                backend="wayland_remote_desktop_portal",
+                target_app=snap.app_name,
+                target_role=snap.role,
+                target_kind=target.target_kind,
+            )
+
         if data is None:
             return PasteResult(
                 status="failed",
@@ -539,18 +633,6 @@ class RemoteDesktopPortalBackend:
                 detail=err_detail or "",
             )
 
-        rotated_token = str(data.get("new_restore_token", "") or "").strip()
-        if rotated_token and rotated_token != saved_token:
-            try:
-                self._store.write_token(rotated_token)
-            except PortalTokenStoreError:
-                pass
-        elif data.get("invalidate_token"):
-            try:
-                self._store.delete_token()
-            except PortalTokenStoreError:
-                pass
-
         status_raw = str(data.get("status", "failed"))
         status: PasteStatus = (
             "pasted"
@@ -560,10 +642,7 @@ class RemoteDesktopPortalBackend:
             else "failed"
         )
         raw_detail = str(data.get("detail", ""))
-        safe_detail = self._safe_detail(
-            _scrub_secret_token(raw_detail, rotated_token),
-            saved_token,
-        )
+        safe_detail = self._safe_detail(raw_detail, saved_token, rotated_token, clipboard_sha256)
         return PasteResult(
             status=status,
             reason=str(data.get("reason", "portal_error")),
