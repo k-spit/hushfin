@@ -803,3 +803,251 @@ def test_pre_set_cancel_event_skips_model_load_for_kartoffel_and_piper(
     monkeypatch.setattr(piper, "_ensure_loaded", _fail_piper_load)
     assert list(piper.synthesize_stream("Hello world.", cancel_event=cancel_ev)) == []
     assert piper_loaded is False
+
+
+def test_kartoffel_tts_probe_a5_rejects_escaping_src_subassets(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    # Probe A5: Reject escaping symlinked package dirs, nested files, broken symlinks,
+    # and escaping targets behind in-bounds symlinked directories before code execution.
+    outside_dir = tmp_path / "outside"
+    outside_dir.mkdir(parents=True)
+    pwned_flag = outside_dir / "pwned_src.flag"
+    script_executed_flag = outside_dir / "script_executed.flag"
+
+    outside_dizione = outside_dir / "dizione"
+    outside_dizione.mkdir()
+    (outside_dizione / "__init__.py").write_text(
+        f"from pathlib import Path\nPath({str(pwned_flag)!r}).write_text('pwned')\n",
+        encoding="utf-8",
+    )
+    outside_evil_py = outside_dir / "evil.py"
+    outside_evil_py.write_text(
+        f"from pathlib import Path\nPath({str(pwned_flag)!r}).write_text('pwned')\n",
+        encoding="utf-8",
+    )
+
+    script_sentinel = (
+        f"from pathlib import Path\n"
+        f"Path({str(script_executed_flag)!r}).write_text('ran')\n"
+        f"class KartoffelTinyVoca:\n"
+        f"    @classmethod\n"
+        f"    def from_pretrained(cls, *a, **kw):\n"
+        f"        return cls()\n"
+    )
+
+    _patch_fake_kartoffel_deps(monkeypatch, numpy_mod=types.SimpleNamespace())
+    monkeypatch.delitem(sys.modules, "dizione", raising=False)
+
+    # 1. Escaping symlinked package directory: src/dizione -> outside/dizione.
+    snap_pkg = tmp_path / "snap_escaping_pkg"
+    (snap_pkg / "src" / "tiny_voca").mkdir(parents=True)
+    (snap_pkg / "kartoffel_tinyvoca.py").write_text(script_sentinel, encoding="utf-8")
+    (snap_pkg / "src" / "dizione").symlink_to(outside_dizione)
+    with pytest.raises(ValueError, match="escapes snapshot directory"):
+        KartoffelTinyVocaTts(model_dir=snap_pkg)._ensure_loaded()
+    assert not script_executed_flag.exists()
+    assert not pwned_flag.exists()
+    assert "dizione" not in sys.modules
+
+    # 2. Escaping symlinked nested file: src/tiny_voca/evil.py -> outside/evil.py.
+    snap_file = tmp_path / "snap_escaping_file"
+    (snap_file / "src" / "tiny_voca").mkdir(parents=True)
+    (snap_file / "kartoffel_tinyvoca.py").write_text(script_sentinel, encoding="utf-8")
+    (snap_file / "src" / "tiny_voca" / "evil.py").symlink_to(outside_evil_py)
+    with pytest.raises(ValueError, match="escapes snapshot directory"):
+        KartoffelTinyVocaTts(model_dir=snap_file)._ensure_loaded()
+    assert not script_executed_flag.exists()
+    assert not pwned_flag.exists()
+
+    # 3. Escaping symlink behind an in-bounds symlinked directory inside src/.
+    snap_chained = tmp_path / "snap_chained_dir"
+    (snap_chained / "src").mkdir(parents=True)
+    alt_pkg = snap_chained / "alt_pkg"
+    alt_pkg.mkdir()
+    (alt_pkg / "evil.py").symlink_to(outside_evil_py)
+    (snap_chained / "src" / "dizione").symlink_to("../alt_pkg")
+    (snap_chained / "kartoffel_tinyvoca.py").write_text(script_sentinel, encoding="utf-8")
+    with pytest.raises(ValueError, match="escapes snapshot directory"):
+        KartoffelTinyVocaTts(model_dir=snap_chained)._ensure_loaded()
+    assert not script_executed_flag.exists()
+
+    # 4. Broken symlink inside src/.
+    snap_broken = tmp_path / "snap_broken_src"
+    (snap_broken / "src" / "tiny_voca").mkdir(parents=True)
+    (snap_broken / "kartoffel_tinyvoca.py").write_text(script_sentinel, encoding="utf-8")
+    (snap_broken / "src" / "tiny_voca" / "missing.py").symlink_to(outside_dir / "does_not_exist.py")
+    with pytest.raises(ValueError, match="broken symlink"):
+        KartoffelTinyVocaTts(model_dir=snap_broken)._ensure_loaded()
+    assert not script_executed_flag.exists()
+
+    # 5. In-bounds symlinked directory loop inside src/ terminates cleanly without recursion loop.
+    snap_loop = _write_fake_kartoffel_snapshot(tmp_path / "snap_inbounds_loop")
+    (snap_loop / "src" / "tiny_voca" / "self_loop").symlink_to("..")
+    assert KartoffelTinyVocaTts(model_dir=snap_loop).voices == ("m10", "f01", "f02")
+
+
+def test_kartoffel_tts_probe_a6_rejects_escaping_config_and_weights(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    # Probe A6: Reject escaping or broken symlinks for config.json and model.safetensors.
+    outside_dir = tmp_path / "outside"
+    outside_dir.mkdir(parents=True)
+    outside_config = outside_dir / "config.json"
+    outside_config.write_text("{}", encoding="utf-8")
+    outside_weights = outside_dir / "model.safetensors"
+    outside_weights.write_bytes(b"fake-weights")
+    script_executed_flag = outside_dir / "script_ran.flag"
+
+    script_sentinel = (
+        f"from pathlib import Path\n"
+        f"Path({str(script_executed_flag)!r}).write_text('ran')\n"
+        f"class KartoffelTinyVoca:\n"
+        f"    @classmethod\n"
+        f"    def from_pretrained(cls, *a, **kw):\n"
+        f"        return cls()\n"
+    )
+
+    _patch_fake_kartoffel_deps(monkeypatch, numpy_mod=types.SimpleNamespace())
+
+    # 1. Escaping config.json symlink.
+    snap_cfg = tmp_path / "snap_bad_config"
+    snap_cfg.mkdir()
+    (snap_cfg / "kartoffel_tinyvoca.py").write_text(script_sentinel, encoding="utf-8")
+    (snap_cfg / "config.json").symlink_to(outside_config)
+    with pytest.raises(ValueError, match=r"config\.json.*escapes snapshot directory"):
+        KartoffelTinyVocaTts(model_dir=snap_cfg)._ensure_loaded()
+    assert not script_executed_flag.exists()
+
+    # 2. Escaping model.safetensors symlink.
+    snap_weights = tmp_path / "snap_bad_weights"
+    snap_weights.mkdir()
+    (snap_weights / "kartoffel_tinyvoca.py").write_text(script_sentinel, encoding="utf-8")
+    (snap_weights / "model.safetensors").symlink_to(outside_weights)
+    with pytest.raises(ValueError, match=r"model\.safetensors.*escapes snapshot directory"):
+        KartoffelTinyVocaTts(model_dir=snap_weights)._ensure_loaded()
+    assert not script_executed_flag.exists()
+
+    # 3. Broken config.json symlink.
+    snap_broken_cfg = tmp_path / "snap_broken_config"
+    snap_broken_cfg.mkdir()
+    (snap_broken_cfg / "kartoffel_tinyvoca.py").write_text(script_sentinel, encoding="utf-8")
+    (snap_broken_cfg / "config.json").symlink_to(outside_dir / "missing.json")
+    with pytest.raises(ValueError, match=r"config\.json.*broken symlink"):
+        KartoffelTinyVocaTts(model_dir=snap_broken_cfg)._ensure_loaded()
+    assert not script_executed_flag.exists()
+
+    # 4. Spoofed HF shared-blobs store where `<hub>/blobs` is a symlink to outside_dir.
+    spoof_hub_root = tmp_path / "spoof_shared_hub"
+    spoof_repo = spoof_hub_root / "models--org--repo"
+    spoof_snap = spoof_repo / "snapshots" / "rev1"
+    (spoof_repo / "blobs").mkdir(parents=True)
+    spoof_snap.mkdir(parents=True)
+    (outside_dir / ".huggingface-shared-blobs").write_text("1\n", encoding="utf-8")
+    (spoof_hub_root / "blobs").symlink_to(outside_dir)
+    (spoof_repo / "blobs" / "etag_weights").symlink_to("../../blobs/model.safetensors")
+    (spoof_snap / "kartoffel_tinyvoca.py").write_text(script_sentinel, encoding="utf-8")
+    (spoof_snap / "model.safetensors").symlink_to("../../blobs/etag_weights")
+    with pytest.raises(ValueError, match=r"model\.safetensors.*escapes snapshot directory"):
+        KartoffelTinyVocaTts(model_dir=spoof_snap)._ensure_loaded()
+    assert not script_executed_flag.exists()
+
+
+def test_kartoffel_tts_positive_hf_multilevel_blob_symlink_snapshot(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    # Genuine HF cache layout with multi-level relative symlinks into `<repo>/blobs/`
+    # and `huggingface_hub >= 2.x` cache-wide shared `<hub>/blobs/<2hex>/<hash>`.
+    hub_root = tmp_path / "hub"
+    shared_blobs_dir = hub_root / "blobs"
+    (shared_blobs_dir / "f8").mkdir(parents=True)
+    (shared_blobs_dir / ".huggingface-shared-blobs").write_text("1\n", encoding="utf-8")
+    shared_weights = shared_blobs_dir / "f8" / "f8weights"
+    shared_weights.write_bytes(b"safetensors-placeholder")
+    shared_lexicon = shared_blobs_dir / "f8" / "f8lexicon"
+    shared_lexicon.write_text("lexicon\n", encoding="utf-8")
+
+    cache_root = hub_root / "models--SebastianBodza--Kartoffel-TinyVoca-v0.1"
+    blobs_dir = cache_root / "blobs"
+    blobs_dir.mkdir(parents=True)
+    snapshot_dir = cache_root / "snapshots" / KARTOFFEL_REVISION
+    (snapshot_dir / "src" / "tiny_voca").mkdir(parents=True)
+    (snapshot_dir / "src" / "dizione" / "data").mkdir(parents=True)
+
+    blob_script = blobs_dir / "blob_script"
+    blob_script.write_text(
+        (
+            "from pathlib import Path\n"
+            "import sys\n"
+            "_SRC = Path(__file__).parent / 'src'\n"
+            "if str(_SRC) not in sys.path:\n"
+            "    sys.path.insert(0, str(_SRC))\n"
+            "from tiny_voca.marker import VALUE as _MARKER\n"
+            "class KartoffelTinyVoca:\n"
+            "    sample_rate = 24000\n"
+            "    def __init__(self):\n"
+            "        self.voices = ['m10', 'f01', 'f02']\n"
+            "        self.marker = _MARKER\n"
+            "    @classmethod\n"
+            "    def from_pretrained(cls, repo_or_dir, device='cpu', frontend=None):\n"
+            "        return cls()\n"
+        ),
+        encoding="utf-8",
+    )
+    blob_config = blobs_dir / "blob_config"
+    blob_config.write_text('{"sample_rate": 24000}\n', encoding="utf-8")
+    # Chained symlink from per-repo blobs to HF shared hub blobs (Xet/LFS layout).
+    (blobs_dir / "blob_weights").symlink_to("../../blobs/f8/f8weights")
+    (blobs_dir / "blob_diz_data").symlink_to("../../blobs/f8/f8lexicon")
+    blob_helper = blobs_dir / "blob_helper"
+    blob_helper.write_text("HELPER = True\n", encoding="utf-8")
+    blob_tv_init = blobs_dir / "blob_tv_init"
+    blob_tv_init.write_text("", encoding="utf-8")
+    blob_tv_marker = blobs_dir / "blob_tv_marker"
+    blob_tv_marker.write_text("VALUE = 'hf-blob-ok'\n", encoding="utf-8")
+    blob_diz_init = blobs_dir / "blob_diz_init"
+    blob_diz_init.write_text("DIZIONE_LOADED = True\n", encoding="utf-8")
+
+    # 2-level, 3-level, 4-level, and 5-level relative symlinks into `<repo>/blobs/`.
+    (snapshot_dir / "kartoffel_tinyvoca.py").symlink_to("../../blobs/blob_script")
+    (snapshot_dir / "config.json").symlink_to("../../blobs/blob_config")
+    (snapshot_dir / "model.safetensors").symlink_to("../../blobs/blob_weights")
+    (snapshot_dir / "src" / "helper.py").symlink_to("../../../blobs/blob_helper")
+    (snapshot_dir / "src" / "tiny_voca" / "__init__.py").symlink_to(
+        "../../../../blobs/blob_tv_init"
+    )
+    (snapshot_dir / "src" / "tiny_voca" / "marker.py").symlink_to(
+        "../../../../blobs/blob_tv_marker"
+    )
+    (snapshot_dir / "src" / "dizione" / "__init__.py").symlink_to("../../../../blobs/blob_diz_init")
+    (snapshot_dir / "src" / "dizione" / "data" / "lex.txt").symlink_to(
+        "../../../../../blobs/blob_diz_data"
+    )
+
+    _patch_fake_kartoffel_deps(monkeypatch, numpy_mod=types.SimpleNamespace())
+    for mod in ("dizione", "tiny_voca", "tiny_voca.marker"):
+        monkeypatch.delitem(sys.modules, mod, raising=False)
+
+    orig_sys_path = list(sys.path)
+    tts = KartoffelTinyVocaTts(model_dir=snapshot_dir)
+    assert tts.voices == ("m10", "f01", "f02")
+    assert sys.path == orig_sys_path
+    assert "dizione" in sys.modules
+    assert getattr(sys.modules["dizione"], "DIZIONE_LOADED", False) is True
+
+
+def test_kartoffel_tts_direct_api_voice_normalization_and_validation() -> None:
+    tts = KartoffelTinyVocaTts(voice=" m10 ")
+    assert tts._voice == "m10"
+
+    tts_ws = KartoffelTinyVocaTts(voice="\tf02\n")
+    assert tts_ws._voice == "f02"
+
+    with pytest.raises(ValueError, match="non-empty"):
+        KartoffelTinyVocaTts(voice="   ")
+
+    with pytest.raises(ValueError, match="non-empty"):
+        KartoffelTinyVocaTts(voice="")

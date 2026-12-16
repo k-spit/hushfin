@@ -165,6 +165,166 @@ class LocalOnnxTts:
                 )
 
 
+_HF_SHARED_BLOBS_MARKER = ".huggingface-shared-blobs"
+
+
+def _resolve_hf_blobs_dirs(resolved_root: Path) -> tuple[Path, ...]:
+    """Return canonical HF blob directories when `resolved_root` is a valid snapshot dir.
+
+    Supports both per-repo `<repo_cache>/blobs/` and `huggingface_hub >= 2.x`
+    cache-wide shared `<hub_cache>/blobs/` (validated by its non-symlink
+    `.huggingface-shared-blobs` marker file).
+    """
+    if resolved_root.parent.name != "snapshots":
+        return ()
+    repo_dir = resolved_root.parent.parent
+    repo_blobs = repo_dir / "blobs"
+    if not repo_blobs.exists() or os.path.islink(repo_blobs) or not repo_blobs.is_dir():
+        return ()
+
+    allowed: list[Path] = [repo_blobs.resolve(strict=True)]
+
+    shared_blobs = repo_dir.parent / "blobs"
+    shared_marker = shared_blobs / _HF_SHARED_BLOBS_MARKER
+    if (
+        shared_blobs.exists()
+        and not os.path.islink(shared_blobs)
+        and shared_blobs.is_dir()
+        and shared_marker.exists()
+        and not os.path.islink(shared_marker)
+        and shared_marker.is_file()
+    ):
+        allowed.append(shared_blobs.resolve(strict=True))
+
+    return tuple(allowed)
+
+
+def _is_within_allowed_roots(
+    resolved_path: Path,
+    resolved_root: Path,
+    resolved_blobs_dirs: tuple[Path, ...],
+) -> bool:
+    if resolved_path.is_relative_to(resolved_root):
+        return True
+    return any(resolved_path.is_relative_to(blobs_dir) for blobs_dir in resolved_blobs_dirs)
+
+
+def _resolve_contained_path(
+    path: Path,
+    *,
+    resolved_root: Path,
+    resolved_blobs_dirs: tuple[Path, ...],
+    label: str,
+    expect_file: bool = False,
+    expect_dir: bool = False,
+) -> Path:
+    try:
+        resolved = path.resolve(strict=True)
+    except FileNotFoundError as exc:
+        if os.path.islink(path):
+            raise ValueError(f"{label} is a broken symlink: {path}") from exc
+        raise FileNotFoundError(f"{label} not found: {path}") from exc
+    except (RuntimeError, OSError) as exc:
+        raise ValueError(f"{label} could not be resolved safely: {path}") from exc
+
+    if not _is_within_allowed_roots(resolved, resolved_root, resolved_blobs_dirs):
+        raise ValueError(
+            f"{label} symlink target escapes snapshot directory: {path} -> {resolved}"
+        )
+
+    if expect_file and not resolved.is_file():
+        raise ValueError(f"{label} path is not a regular file: {path}")
+    if expect_dir and not resolved.is_dir():
+        raise ValueError(f"{label} path is not a directory: {path}")
+    return resolved
+
+
+def _raise_walk_error(exc: OSError) -> None:
+    raise exc
+
+
+def _validate_kartoffel_snapshot(root_dir: Path) -> Path:
+    """Validate snapshot directory, script, weights/config, and `src/` against symlink escapes."""
+    try:
+        resolved_root = root_dir.resolve(strict=True)
+    except FileNotFoundError as exc:
+        raise FileNotFoundError(f"Kartoffel model directory not found: {root_dir}") from exc
+    if not resolved_root.is_dir():
+        raise FileNotFoundError(f"Kartoffel model directory not found: {root_dir}")
+
+    resolved_blobs_dirs = _resolve_hf_blobs_dirs(resolved_root)
+
+    script_path = root_dir / "kartoffel_tinyvoca.py"
+    _resolve_contained_path(
+        script_path,
+        resolved_root=resolved_root,
+        resolved_blobs_dirs=resolved_blobs_dirs,
+        label="Kartoffel script",
+        expect_file=True,
+    )
+
+    for asset_name in ("config.json", "model.safetensors"):
+        asset_path = root_dir / asset_name
+        if os.path.lexists(asset_path):
+            _resolve_contained_path(
+                asset_path,
+                resolved_root=resolved_root,
+                resolved_blobs_dirs=resolved_blobs_dirs,
+                label=f"Kartoffel snapshot asset ({asset_name})",
+                expect_file=True,
+            )
+
+    src_dir = root_dir / "src"
+    if os.path.lexists(src_dir):
+        resolved_src = _resolve_contained_path(
+            src_dir,
+            resolved_root=resolved_root,
+            resolved_blobs_dirs=resolved_blobs_dirs,
+            label="Kartoffel snapshot src",
+            expect_dir=True,
+        )
+        pending_dirs: list[Path] = [resolved_src]
+        visited_dirs: set[Path] = {resolved_src}
+        while pending_dirs:
+            current_dir = pending_dirs.pop()
+            for walk_root, dirnames, filenames in os.walk(
+                current_dir,
+                followlinks=False,
+                onerror=_raise_walk_error,
+            ):
+                walk_root_path = Path(walk_root)
+                keep_dirnames: list[str] = []
+                for dirname in dirnames:
+                    entry = walk_root_path / dirname
+                    resolved_entry = _resolve_contained_path(
+                        entry,
+                        resolved_root=resolved_root,
+                        resolved_blobs_dirs=resolved_blobs_dirs,
+                        label="Kartoffel snapshot asset",
+                        expect_dir=True,
+                    )
+                    if os.path.islink(entry):
+                        if resolved_entry not in visited_dirs:
+                            visited_dirs.add(resolved_entry)
+                            pending_dirs.append(resolved_entry)
+                    elif resolved_entry not in visited_dirs:
+                        visited_dirs.add(resolved_entry)
+                        keep_dirnames.append(dirname)
+                dirnames[:] = keep_dirnames
+
+                for filename in filenames:
+                    entry = walk_root_path / filename
+                    _resolve_contained_path(
+                        entry,
+                        resolved_root=resolved_root,
+                        resolved_blobs_dirs=resolved_blobs_dirs,
+                        label="Kartoffel snapshot asset",
+                        expect_file=True,
+                    )
+
+    return script_path
+
+
 class KartoffelTinyVocaTts:
     """CPU-only 24 kHz German TTS provider backed by `SebastianBodza/Kartoffel-TinyVoca-v0.1`.
 
@@ -184,7 +344,10 @@ class KartoffelTinyVocaTts:
         chunk_ms: float = 20.0,
         seed: int = 1234,
     ) -> None:
-        self._voice = voice
+        cleaned_voice = voice.strip()
+        if not cleaned_voice:
+            raise ValueError("KartoffelTinyVocaTts requires a non-empty `voice`.")
+        self._voice = cleaned_voice
         self._repo_id = repo_id
         self._revision = revision
         self._model_dir = Path(model_dir).expanduser() if model_dir is not None else None
@@ -245,39 +408,9 @@ class KartoffelTinyVocaTts:
 
             # Keep lexical `root_dir` and `script_path` for `spec_from_file_location` so
             # Hugging Face snapshot symlinks keep `Path(__file__).parent / "src"` intact,
-            # while validating resolved symlink targets against strict containment rules.
+            # while validating resolved symlink targets across script, weights/config, and `src/`.
             root_dir = Path(os.path.abspath(os.fspath(snapshot_dir)))
-            try:
-                resolved_root = root_dir.resolve(strict=True)
-            except FileNotFoundError as exc:
-                raise FileNotFoundError(f"Kartoffel model directory not found: {root_dir}") from exc
-            if not resolved_root.is_dir():
-                raise FileNotFoundError(f"Kartoffel model directory not found: {root_dir}")
-
-            script_path = root_dir / "kartoffel_tinyvoca.py"
-            try:
-                resolved_script = script_path.resolve(strict=True)
-            except FileNotFoundError as exc:
-                raise FileNotFoundError(f"Kartoffel script not found: {script_path}") from exc
-            if not resolved_script.is_file():
-                raise ValueError(f"Kartoffel script path is not a regular file: {script_path}")
-
-            in_snapshot = resolved_script.is_relative_to(resolved_root)
-            in_hf_blobs = False
-            if not in_snapshot and resolved_root.parent.name == "snapshots":
-                blobs_dir = resolved_root.parent.parent / "blobs"
-                if (
-                    blobs_dir.exists()
-                    and not os.path.islink(blobs_dir)
-                    and blobs_dir.is_dir()
-                ):
-                    resolved_blobs = blobs_dir.resolve(strict=True)
-                    in_hf_blobs = resolved_script.is_relative_to(resolved_blobs)
-            if not (in_snapshot or in_hf_blobs):
-                raise ValueError(
-                    f"Kartoffel script symlink target escapes snapshot directory: "
-                    f"{script_path} -> {resolved_script}"
-                )
+            script_path = _validate_kartoffel_snapshot(root_dir)
 
             digest = hashlib.sha256(str(script_path).encode("utf-8")).hexdigest()[:16]
             mod_name = f"_hushfin_kartoffel_tinyvoca_{digest}"
