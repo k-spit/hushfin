@@ -315,27 +315,39 @@ def test_socket_protocol_toggle_and_cancel_roundtrips(short_sock_dir: Path) -> N
 
 def test_socket_toggle_and_cancel_reject_unauthorized_peer_uid(short_sock_dir: Path) -> None:
     sock_path = short_sock_dir / "uid" / "c.sock"
-    called = False
+    toggle_called = False
+    cancel_called = False
 
     def _on_toggle(mode: str) -> ControlResponse:
-        nonlocal called
+        nonlocal toggle_called
         del mode
-        called = True
+        toggle_called = True
         return ControlResponse(ok=True, command="TOGGLE NEXUS", state="LISTENING_NEXUS")
+
+    def _on_cancel() -> float:
+        nonlocal cancel_called
+        cancel_called = True
+        return 0.0
 
     with ControlSocketServer(
         sock_path,
         on_stop=lambda: 0.0,
         on_toggle=_on_toggle,
-        on_cancel=lambda: 0.0,
+        on_cancel=_on_cancel,
         allowed_uid=os.getuid(),
         peer_uid_getter=lambda _conn: os.getuid() + 1234,
         install_sigusr1=False,
     ):
-        resp = send_control_command(sock_path, "TOGGLE NEXUS")
-        assert resp.ok is False
-        assert "unauthorized peer uid" in resp.detail
-        assert called is False
+        resp_toggle = send_control_command(sock_path, "TOGGLE NEXUS")
+        assert resp_toggle.ok is False
+        assert "unauthorized peer uid" in resp_toggle.detail
+
+        resp_cancel = send_control_command(sock_path, "CANCEL")
+        assert resp_cancel.ok is False
+        assert "unauthorized peer uid" in resp_cancel.detail
+
+        assert toggle_called is False
+        assert cancel_called is False
 
 
 def test_hushfin_ctl_toggle_cancel_and_argument_validation(

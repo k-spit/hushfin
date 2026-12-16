@@ -368,3 +368,99 @@ def test_hushfin_ctl_cli_roundtrip_and_missing_socket(
 
     with pytest.raises(ControlSocketError):
         send_control_command(sock_path, "PING")
+
+
+def test_send_control_command_drains_early_rejection_after_broken_pipe_and_fails_on_silent_close(
+    short_sock_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Drain queued JSON rejection on early EPIPE, but never hide a silent or invalid close."""
+    import hushfin.control.socket as sock_mod
+
+    sock_path = short_sock_dir / "epipe" / "c.sock"
+    toggle_called = False
+    cancel_called = False
+    saw_broken_pipe = False
+    real_socket_cls = socket.socket
+
+    def _on_toggle(_mode: str) -> dict[str, object]:
+        nonlocal toggle_called
+        toggle_called = True
+        return {"ok": True}
+
+    def _on_cancel() -> float:
+        nonlocal cancel_called
+        cancel_called = True
+        return 0.0
+
+    class _DelayedSendSocket(real_socket_cls):
+        def connect(self, address: object) -> None:
+            super().connect(address)  # type: ignore[arg-type]
+            # Wait briefly so the server's accept -> reject -> close completes before sendall().
+            time.sleep(0.03)
+
+        def sendall(self, data: bytes, flags: int = 0) -> None:  # type: ignore[override]
+            nonlocal saw_broken_pipe
+            try:
+                super().sendall(data, flags)
+            except (BrokenPipeError, ConnectionResetError):
+                saw_broken_pipe = True
+                raise
+
+    with ControlSocketServer(
+        sock_path,
+        on_stop=lambda: 0.0,
+        on_toggle=_on_toggle,
+        on_cancel=_on_cancel,
+        allowed_uid=os.getuid(),
+        peer_uid_getter=lambda _conn: os.getuid() + 1234,
+        install_sigusr1=False,
+    ):
+        monkeypatch.setattr(sock_mod.socket, "socket", _DelayedSendSocket)
+        for cmd in ("TOGGLE NEXUS", "CANCEL"):
+            saw_broken_pipe = False
+            resp = send_control_command(sock_path, cmd)
+            assert saw_broken_pipe is True, f"expected deterministic EPIPE race for {cmd}"
+            assert resp.ok is False
+            assert "unauthorized peer uid" in resp.detail
+        monkeypatch.setattr(sock_mod.socket, "socket", real_socket_cls)
+
+    assert toggle_called is False
+    assert cancel_called is False
+
+    # Negative control 1: peer closes immediately WITHOUT sending any response -> must STILL fail.
+    silent_sock = short_sock_dir / "epipe" / "silent.sock"
+    listener = real_socket_cls(socket.AF_UNIX, socket.SOCK_STREAM)
+    listener.bind(str(silent_sock))
+    listener.listen(2)
+
+    def _accept_and_close(reply: bytes | None) -> None:
+        conn, _ = listener.accept()
+        try:
+            if reply is not None:
+                conn.sendall(reply)
+        finally:
+            conn.close()
+
+    try:
+        t1 = threading.Thread(target=_accept_and_close, args=(None,), daemon=True)
+        t1.start()
+        monkeypatch.setattr(sock_mod.socket, "socket", _DelayedSendSocket)
+        saw_broken_pipe = False
+        with pytest.raises(ControlSocketError, match="Failed to communicate"):
+            send_control_command(silent_sock, "TOGGLE NEXUS")
+        assert saw_broken_pipe is True
+        t1.join(timeout=1.0)
+
+        # Negative control 2: peer sends non-JSON garbage and closes -> must STILL fail.
+        t2 = threading.Thread(target=_accept_and_close, args=(b"not-json\n",), daemon=True)
+        t2.start()
+        saw_broken_pipe = False
+        with pytest.raises(ControlSocketError, match="Invalid JSON response"):
+            send_control_command(silent_sock, "CANCEL")
+        assert saw_broken_pipe is True
+        t2.join(timeout=1.0)
+    finally:
+        monkeypatch.setattr(sock_mod.socket, "socket", real_socket_cls)
+        listener.close()
+        silent_sock.unlink(missing_ok=True)

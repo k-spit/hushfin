@@ -737,7 +737,13 @@ def send_control_command(
         client.settimeout(max(0.01, deadline - time.monotonic()))
         client.connect(str(socket_path))
         payload = (json.dumps({"command": normalized}) + "\n").encode("utf-8")
-        client.sendall(payload)
+        write_err: OSError | None = None
+        try:
+            client.sendall(payload)
+        except (BrokenPipeError, ConnectionResetError) as exc:
+            # The server rejects unauthorized peers immediately on accept() by queuing a JSON
+            # error reply and closing; drain any already-queued reply before failing.
+            write_err = exc
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -759,6 +765,8 @@ def send_control_command(
                     f"Response from control socket {socket_path} exceeded max length."
                 )
             buf.extend(data)
+        if not buf.strip() and write_err is not None:
+            raise write_err
     except ControlSocketError:
         raise
     except (TimeoutError, OSError) as exc:
