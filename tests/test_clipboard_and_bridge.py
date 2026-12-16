@@ -205,8 +205,8 @@ def test_wayland_clipboard_writes_stdin_only_and_redacts_secrets() -> None:
     assert len(recorded) == 1
     cmd_args, stdin_data, timeout_s = recorded[0]
 
-    # Transcript must NEVER appear in argv; strictly UTF-8 bytes via stdin.
-    assert cmd_args == ["/usr/bin/wl-copy"]
+    # Transcript must NEVER appear in argv; strictly UTF-8 bytes via stdin with explicit MIME type.
+    assert cmd_args == ["/usr/bin/wl-copy", "--type", "text/plain;charset=utf-8"]
     assert timeout_s > 0
     assert stdin_data is not None
     decoded = stdin_data.decode("utf-8")
@@ -246,7 +246,7 @@ def test_wayland_clipboard_unredacted_copy_still_redacts_optional_notification()
     assert len(recorded) == 2
 
     wl_args, wl_stdin = recorded[0]
-    assert wl_args == ["/usr/bin/wl-copy"]
+    assert wl_args == ["/usr/bin/wl-copy", "--type", "text/plain;charset=utf-8"]
     assert wl_stdin == f"Raw token {secret}".encode()
     assert res.copied_text == f"Raw token {secret}"
     assert res.redacted is False
@@ -321,7 +321,36 @@ def test_wayland_clipboard_fail_closed_errors_and_best_effort_notify() -> None:
     )
     ok_res = clip_no_notify.copy_text("clean text")
     assert ok_res.copied_text == "clean text"
+    assert ok_res.mime_type == "text/plain;charset=utf-8"
     assert ok_res.notified is False
+
+    # Literal markup- and script-like transcripts MUST always pass explicit plain UTF-8 MIME type.
+    seen_markup: list[tuple[list[str], bytes | None]] = []
+
+    def _markup_runner(
+        args: list[str], stdin_bytes: bytes | None, timeout: float
+    ) -> subprocess.CompletedProcess[bytes]:
+        del timeout
+        seen_markup.append((args, stdin_bytes))
+        return subprocess.CompletedProcess(args, 0, b"", b"")
+
+    clip_markup = WaylandClipboard(
+        redactor=redactor,
+        which_fn=lambda name: "/usr/bin/wl-copy" if name == "wl-copy" else None,
+        runner=_markup_runner,
+    )
+    for sample in (
+        "#!/bin/bash\necho hi",
+        '<?xml version="1.0"?><a/>',
+        "<html><b>literal markup</b></html>",
+    ):
+        res_m = clip_markup.copy_text(sample)
+        assert res_m.copied_text == sample
+        assert res_m.mime_type == "text/plain;charset=utf-8"
+    assert len(seen_markup) == 3
+    for cmd_args, stdin_bytes in seen_markup:
+        assert cmd_args == ["/usr/bin/wl-copy", "--type", "text/plain;charset=utf-8"]
+        assert stdin_bytes is not None
 
 
 # ---------------------------------------------------------------------------

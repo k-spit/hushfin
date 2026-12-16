@@ -782,6 +782,7 @@ def _cmd_daemon(
             redactor=redactor,
             redact_dictation=config.redact_dictation,
             desktop_notifications=config.desktop_notifications,
+            track_ownership=config.dictate_auto_paste and config.dictate_paste_portal,
         )
         if config.dictate_auto_paste:
             portal_backend = (

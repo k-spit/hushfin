@@ -17,9 +17,15 @@ from hushfin.audio.pipewire import PipeWireError, zero_bytearray
 from hushfin.clipboard.paste import (
     DictationPaster,
     PasteResult,
+    PinnedPasteTarget,
     PinResult,
 )
-from hushfin.clipboard.wayland import ClipboardAdapter, ClipboardError, DryRunClipboard
+from hushfin.clipboard.wayland import (
+    ClipboardAdapter,
+    ClipboardError,
+    ClipboardOwnershipHandle,
+    DryRunClipboard,
+)
 from hushfin.config import (
     DEFAULT_DUCK_LEVEL_PERCENT,
     MAX_DUCK_LEVEL_PERCENT,
@@ -976,6 +982,33 @@ class HushfinDaemon:
                 return None
             return self._dictate_pin_result
 
+    def _call_paste_pinned_target(
+        self,
+        paster: DictationPaster,
+        pinned: PinnedPasteTarget,
+        text: str,
+        *,
+        ownership: ClipboardOwnershipHandle | None,
+        cancel_ev: threading.Event,
+    ) -> PasteResult:
+        paste_fn = paster.paste_pinned_target
+        params: Mapping[str, inspect.Parameter]
+        try:
+            params = inspect.signature(paste_fn).parameters
+        except (TypeError, ValueError):
+            params = {}
+        supports_ownership = "clipboard_ownership" in params or any(
+            param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values()
+        )
+        if supports_ownership:
+            return paste_fn(
+                pinned,
+                text,
+                clipboard_ownership=ownership,
+                cancel_event=cancel_ev,
+            )
+        return paste_fn(pinned, text, cancel_event=cancel_ev)
+
     def _finish_dictate_turn(
         self,
         gen: int,
@@ -1018,70 +1051,82 @@ class HushfinDaemon:
                 self._audit.log_event("daemon_dictate_error", err_payload)
             return
 
-        if cancel_ev.is_set() or not self._is_current_gen(gen):
-            return
+        try:
+            if cancel_ev.is_set() or not self._is_current_gen(gen):
+                return
 
-        paste_res: PasteResult | None = None
-        if self._dictate_auto_paste:
-            if self._dry_run:
-                paste_res = PasteResult(
-                    status="skipped",
-                    reason="dry_run",
-                    backend="dry_run",
-                )
-            elif not copy_res.copied_text:
-                paste_res = PasteResult(status="skipped", reason="empty_text")
-            else:
-                pin_res = self._await_dictate_pin(gen, cancel_ev)
-                if cancel_ev.is_set() or not self._is_current_gen(gen):
-                    return
-                with self._lock:
-                    already_pasted = gen in self._dictate_pasted_gens
-                    if not already_pasted:
-                        self._dictate_pasted_gens.append(gen)
-                if already_pasted:
-                    paste_res = PasteResult(status="skipped", reason="duplicate_paste_prevented")
-                elif self._paster is None:
+            paste_res: PasteResult | None = None
+            if self._dictate_auto_paste:
+                if self._dry_run:
                     paste_res = PasteResult(
                         status="skipped",
-                        reason="backend_unavailable",
-                        detail="No dictation paster backend configured.",
+                        reason="dry_run",
+                        backend="dry_run",
                     )
-                elif pin_res is None:
-                    paste_res = PasteResult(status="skipped", reason="target_unavailable")
-                elif pin_res.pinned is None:
-                    pin_status: Literal["skipped", "failed"] = (
-                        "failed" if pin_res.reason in ("process_error", "timeout") else "skipped"
-                    )
-                    paste_res = PasteResult(
-                        status=pin_status,
-                        reason=pin_res.reason,
-                        target_app=pin_res.target_app,
-                        target_role=pin_res.target_role,
-                        target_kind=pin_res.target_kind,
-                        detail=pin_res.detail,
-                    )
+                elif not copy_res.copied_text:
+                    paste_res = PasteResult(status="skipped", reason="empty_text")
                 else:
-                    try:
-                        paste_res = self._paster.paste_pinned_target(
-                            pin_res.pinned,
-                            copy_res.copied_text,
-                            cancel_event=cancel_ev,
-                        )
-                    except Exception as exc:
-                        safe_paste_err = self._redactor.redact_text(str(exc)).text
+                    pin_res = self._await_dictate_pin(gen, cancel_ev)
+                    if cancel_ev.is_set() or not self._is_current_gen(gen):
+                        return
+                    with self._lock:
+                        already_pasted = gen in self._dictate_pasted_gens
+                        if not already_pasted:
+                            self._dictate_pasted_gens.append(gen)
+                    if already_pasted:
                         paste_res = PasteResult(
-                            status="failed",
-                            reason="process_error",
+                            status="skipped", reason="duplicate_paste_prevented"
+                        )
+                    elif self._paster is None:
+                        paste_res = PasteResult(
+                            status="skipped",
+                            reason="backend_unavailable",
+                            detail="No dictation paster backend configured.",
+                        )
+                    elif pin_res is None:
+                        paste_res = PasteResult(status="skipped", reason="target_unavailable")
+                    elif pin_res.pinned is None:
+                        pin_status: Literal["skipped", "failed"] = (
+                            "failed"
+                            if pin_res.reason in ("process_error", "timeout")
+                            else "skipped"
+                        )
+                        paste_res = PasteResult(
+                            status=pin_status,
+                            reason=pin_res.reason,
                             target_app=pin_res.target_app,
                             target_role=pin_res.target_role,
                             target_kind=pin_res.target_kind,
-                            detail=f"Paste execution failed: {safe_paste_err}",
+                            detail=pin_res.detail,
                         )
-            self._record_dictate_paste(gen, paste_res)
+                    else:
+                        try:
+                            paste_res = self._call_paste_pinned_target(
+                                self._paster,
+                                pin_res.pinned,
+                                copy_res.copied_text,
+                                ownership=copy_res.ownership,
+                                cancel_ev=cancel_ev,
+                            )
+                        except Exception as exc:
+                            safe_paste_err = self._redactor.redact_text(str(exc)).text
+                            paste_res = PasteResult(
+                                status="failed",
+                                reason="process_error",
+                                target_app=pin_res.target_app,
+                                target_role=pin_res.target_role,
+                                target_kind=pin_res.target_kind,
+                                detail=f"Paste execution failed: {safe_paste_err}",
+                            )
+                self._record_dictate_paste(gen, paste_res)
 
-        if cancel_ev.is_set() or not self._is_current_gen(gen):
-            return
+            if cancel_ev.is_set() or not self._is_current_gen(gen):
+                return
+        finally:
+            if copy_res.ownership is not None:
+                # Detach ownership monitor cleanly without killing `wl-copy`, preserving manual
+                # Ctrl+V fallback and releasing the monitor pipe FD immediately.
+                copy_res.ownership.detach()
 
         with self._lock:
             self._turns_completed += 1

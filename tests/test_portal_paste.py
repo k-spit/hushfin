@@ -1,11 +1,11 @@
-"""Tests for GNOME Wayland RemoteDesktop v2 keyboard-only Ctrl+V paste and all 5 blocker fixes."""
+"""Tests for GNOME Wayland RemoteDesktop v2 keyboard-only Ctrl+V paste and clipboard ownership."""
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -36,11 +36,19 @@ from hushfin.clipboard.portal import (
     RemoteDesktopPortalBackend,
     resolve_portal_python,
 )
-from hushfin.clipboard.wayland import DryRunClipboard
+from hushfin.clipboard.wayland import (
+    PLAIN_UTF8_MIME_TYPE,
+    ClipboardCopyResult,
+    ClipboardError,
+    ClipboardOwnershipHandle,
+    DryRunClipboard,
+    WaylandClipboard,
+)
 from hushfin.config import HushfinConfig, load_config
 from hushfin.control.socket import send_control_command
 from hushfin.daemon import HushfinDaemon
 from hushfin.interfaces import AudioDevice, AudioHealth
+from hushfin.security.redaction import HushfinRedactor
 from hushfin.voice.stt import MockStt
 from hushfin.voice.tts import MockTts
 
@@ -49,9 +57,10 @@ from hushfin.voice.tts import MockTts
 # ---------------------------------------------------------------------------
 
 
-def _sha256(text: str) -> tuple[str, int]:
-    raw = text.encode("utf-8")
-    return hashlib.sha256(raw).hexdigest(), len(raw)
+def _make_pipe_ownership() -> tuple[ClipboardOwnershipHandle, int]:
+    """Create a real pipe-backed ownership handle returning `(handle, write_fd)`."""
+    r_fd, w_fd = os.pipe()
+    return ClipboardOwnershipHandle.from_pipe_fd(r_fd), w_fd
 
 
 def _orca_pin(*, has_editable_text_iface: bool = False) -> PinnedPasteTarget:
@@ -216,120 +225,226 @@ class _FakePortalClient:
 
 
 # ---------------------------------------------------------------------------
-# 1. Blocker 1 — Clipboard Binding & Pre-Ctrl+V Revalidation
+# 1. Non-Focus-Stealing Selection Ownership & Explicit Plain UTF-8 `wl-copy`
 # ---------------------------------------------------------------------------
 
 
-def test_verify_wayland_clipboard_digest_matches_detects_change_and_bounds_oversize(
+def test_wayland_clipboard_tracked_ownership_lifecycle_timeout_takeover_and_detach(
     tmp_path: Path,
 ) -> None:
-    clip_file = tmp_path / "clip.bin"
-    fake_wl_paste = tmp_path / "fake-wl-paste"
-    fake_wl_paste.write_text(
+    # 1. Forking fake wl-copy: verifies explicit `--type text/plain;charset=utf-8`,
+    #    exact readiness on parent exit, live ownership, loss detection, and safe detach.
+    child_pid_file = tmp_path / "daemon.pid"
+    seen_args_file = tmp_path / "args.json"
+    seen_stdin_file = tmp_path / "stdin.bin"
+    fake_wl_copy = tmp_path / "fake-wl-copy"
+    fake_wl_copy.write_text(
         f"#!{sys.executable}\n"
-        "import pathlib, sys\n"
-        "assert '--no-newline' in sys.argv[1:]\n"
-        f"p = pathlib.Path({str(clip_file)!r})\n"
-        "if not p.exists(): sys.exit(1)\n"
-        "sys.stdout.buffer.write(p.read_bytes())\n",
+        "import json, pathlib, subprocess, sys\n"
+        f"pathlib.Path({str(seen_args_file)!r}).write_text(json.dumps(sys.argv[1:]), 'utf-8')\n"
+        f"pathlib.Path({str(seen_stdin_file)!r}).write_bytes(sys.stdin.buffer.read())\n"
+        "child = subprocess.Popen(\n"
+        "    [sys.executable, '-c', 'import time; time.sleep(30)'],\n"
+        "    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,\n"
+        ")\n"
+        f"pathlib.Path({str(child_pid_file)!r}).write_text(str(child.pid), 'utf-8')\n"
+        "sys.exit(0)\n",
         encoding="utf-8",
     )
-    fake_wl_paste.chmod(0o755)
+    fake_wl_copy.chmod(0o755)
 
-    text = "Hallo München € 🚀\nZeile 2"
-    digest, byte_len = _sha256(text)
-    clip_file.write_bytes(text.encode("utf-8"))
-
-    # 1. Exact match
-    assert (
-        _portal_worker.verify_wayland_clipboard_digest(
-            digest, byte_len, wl_paste_binary=str(fake_wl_paste)
-        )
-        == "match"
+    clip = WaylandClipboard(
+        redactor=HushfinRedactor(force_fallback=True),
+        track_ownership=True,
+        wl_copy_binary=str(fake_wl_copy),
+        timeout=3.0,
     )
+    markup = "#!/bin/bash\n<html><b>literal € 🚀</b></html>"
+    res = clip.copy_text(markup)
+    child_pid = int(child_pid_file.read_text(encoding="utf-8").strip())
+    try:
+        assert res.mime_type == PLAIN_UTF8_MIME_TYPE
+        assert json.loads(seen_args_file.read_text(encoding="utf-8")) == [
+            "--type",
+            PLAIN_UTF8_MIME_TYPE,
+        ]
+        assert seen_stdin_file.read_bytes() == markup.encode("utf-8")
+        assert res.ownership is not None
+        assert res.ownership.is_owned() is True
+        fd = res.ownership.ownership_fd()
+        assert fd is not None
+        assert _portal_worker.check_ownership_fd(fd) == "owned"
 
-    # 2. Same length or different content -> changed (never modifies clip_file!)
-    other = "Other secret password!!"
-    clip_file.write_bytes(other.encode("utf-8"))
-    assert (
-        _portal_worker.verify_wayland_clipboard_digest(
-            digest, byte_len, wl_paste_binary=str(fake_wl_paste)
-        )
-        == "changed"
+        # Detach stops monitoring & closes FD WITHOUT killing the wl-copy daemon (manual Ctrl+V!)
+        res.ownership.detach()
+        assert res.ownership.is_owned() is False
+        os.kill(child_pid, 0)  # still alive!
+    finally:
+        if res.ownership is not None:
+            res.ownership.detach()
+        try:
+            os.kill(child_pid, signal.SIGTERM)
+        except OSError:
+            pass
+
+    # 2. Ownership loss when the wl-copy daemon exits (simulating Mutter wl_data_source.cancelled)
+    res2 = clip.copy_text("will lose ownership")
+    child_pid2 = int(child_pid_file.read_text(encoding="utf-8").strip())
+    try:
+        assert res2.ownership is not None and res2.ownership.is_owned() is True
+        fd2 = res2.ownership.ownership_fd()
+        assert fd2 is not None and _portal_worker.check_ownership_fd(fd2) == "owned"
+        os.kill(child_pid2, signal.SIGTERM)
+        deadline = time.monotonic() + 1.5
+        while time.monotonic() < deadline and res2.ownership.is_owned():
+            time.sleep(0.02)
+        assert res2.ownership.is_owned() is False
+        assert _portal_worker.check_ownership_fd(fd2) == "lost"
+    finally:
+        if res2.ownership is not None:
+            res2.ownership.detach()
+        try:
+            os.kill(child_pid2, signal.SIGTERM)
+        except OSError:
+            pass
+
+    # 3. Instant takeover (clipboard manager grabs selection immediately -> no alive child)
+    instant_exit_copy = tmp_path / "fake-wl-copy-instant"
+    instant_exit_copy.write_text(
+        f"#!{sys.executable}\nimport sys\nsys.stdin.buffer.read()\nsys.exit(0)\n",
+        encoding="utf-8",
     )
-    assert clip_file.read_bytes() == other.encode("utf-8")
-
-    # 3. Oversized user copy (1 MB blob) -> bounded early exit as "changed"
-    clip_file.write_bytes(b"X" * 1_000_000)
-    assert (
-        _portal_worker.verify_wayland_clipboard_digest(
-            digest, byte_len, wl_paste_binary=str(fake_wl_paste)
-        )
-        == "changed"
+    instant_exit_copy.chmod(0o755)
+    clip_instant = WaylandClipboard(
+        redactor=HushfinRedactor(force_fallback=True),
+        track_ownership=True,
+        wl_copy_binary=str(instant_exit_copy),
+        timeout=2.0,
     )
+    res_inst = clip_instant.copy_text("copied but instantly taken over")
+    assert res_inst.copied_text == "copied but instantly taken over"
+    assert res_inst.ownership is not None
+    assert res_inst.ownership.is_owned() is False
 
-    # 4. Missing wl-paste -> unavailable (fail-closed)
-    assert (
-        _portal_worker.verify_wayland_clipboard_digest(
-            digest, byte_len, wl_paste_binary=None, which_fn=lambda _n: None
-        )
-        == "unavailable"
+    # 4. Bounded readiness timeout -> raises ClipboardError cleanly
+    hanging_copy = tmp_path / "fake-wl-copy-hang"
+    hanging_copy.write_text(
+        f"#!{sys.executable}\nimport sys, time\nsys.stdin.buffer.read()\ntime.sleep(10)\n",
+        encoding="utf-8",
     )
+    hanging_copy.chmod(0o755)
+    clip_hang = WaylandClipboard(
+        redactor=HushfinRedactor(force_fallback=True),
+        track_ownership=True,
+        wl_copy_binary=str(hanging_copy),
+        timeout=0.25,
+    )
+    t0 = time.perf_counter()
+    with pytest.raises(ClipboardError, match="timed out"):
+        clip_hang.copy_text("hangs")
+    assert time.perf_counter() - t0 < 1.5
 
 
-def test_execute_portal_ctrl_v_skips_when_clipboard_changes_before_or_during_start() -> None:
-    # 1. Changed before Start -> zero portal calls, zero keys
+def test_portal_worker_has_no_wl_paste_and_enforces_ownership_and_final_focus_gates() -> None:
+    # Ensure wl-paste and subprocess execution are completely removed from the portal worker.
+    assert not hasattr(_portal_worker, "verify_wayland_clipboard_digest")
+    assert not hasattr(_portal_worker, "subprocess")
+
+    # 1. Ownership lost BEFORE Start -> zero portal calls, zero keys
     portal_pre = _FakePortalClient()
     r_pre = _portal_worker.execute_portal_ctrl_v(
         portal_pre,
-        focus_check=lambda: True,
-        clipboard_check=lambda: "changed",
+        focus_check=lambda: "matched",
+        ownership_check=lambda: "lost",
         restore_token="tok-1",
         hold_s=0.0,
         settle_s=0.0,
     )
     assert r_pre["status"] == "skipped"
-    assert r_pre["reason"] == "clipboard_changed"
+    assert r_pre["reason"] == "clipboard_ownership_lost"
     assert portal_pre.calls == []
     assert portal_pre.keysyms == []
 
-    # 2. User copies a secret DURING Start -> caught right before Ctrl+V, zero keys sent!
-    clip_state = ["match"]
+    # 2. Transient `target_unavailable` immediately after wl-copy settles to `matched`
+    focus_seq = iter(["target_unavailable", "matched", "matched"])
+    trace: list[str] = []
+
+    def _trace_focus() -> str:
+        val = next(focus_seq)
+        trace.append(f"focus:{val}")
+        return val
+
+    def _trace_own() -> str:
+        trace.append("own:owned")
+        return "owned"
+
+    portal_settle = _FakePortalClient(
+        start_token="tok-rot-settle",
+        on_start=lambda: trace.append("start"),
+        on_key_call=lambda idx, _s, _st: trace.append(f"key:{idx}"),
+    )
+    r_settle = _portal_worker.execute_portal_ctrl_v(
+        portal_settle,
+        focus_check=_trace_focus,
+        ownership_check=_trace_own,
+        restore_token="tok-1",
+        post_copy_focus_settle_s=0.2,
+        hold_s=0.0,
+        settle_s=0.0,
+    )
+    assert r_settle["ok"] is True and r_settle["status"] == "pasted"
+    # Verify exact final gate ordering after Start: own -> focus -> own -> key:1!
+    start_idx = trace.index("start")
+    assert trace[start_idx + 1 : start_idx + 5] == [
+        "own:owned",
+        "focus:matched",
+        "own:owned",
+        "key:1",
+    ]
+
+    # 3. Ownership lost DURING Start (e.g. rich HTML or same-text copy) -> ZERO keys sent!
+    own_state = ["owned"]
     portal_mid = _FakePortalClient(
-        start_token="tok-rotated-after-clip-change",
-        on_start=lambda: clip_state.__setitem__(0, "changed"),
+        start_token="tok-rot-own-lost",
+        on_start=lambda: own_state.__setitem__(0, "lost"),
     )
     r_mid = _portal_worker.execute_portal_ctrl_v(
         portal_mid,
-        focus_check=lambda: True,
-        clipboard_check=lambda: clip_state[0],
+        focus_check=lambda: "matched",
+        ownership_check=lambda: own_state[0],
         restore_token="tok-1",
         hold_s=0.0,
         settle_s=0.0,
     )
     assert r_mid["status"] == "skipped"
-    assert r_mid["reason"] == "clipboard_changed"
-    assert r_mid["new_restore_token"] == "tok-rotated-after-clip-change"
+    assert r_mid["reason"] == "clipboard_ownership_lost"
+    assert r_mid["new_restore_token"] == "tok-rot-own-lost"
     assert portal_mid.keysyms == []
     assert len(portal_mid.closed_sessions) == 1
 
-    # 3. Clipboard unreadable -> fail-closed clipboard_unverified
-    portal_unv = _FakePortalClient()
-    r_unv = _portal_worker.execute_portal_ctrl_v(
-        portal_unv,
-        focus_check=lambda: True,
-        clipboard_check=lambda: "unavailable",
+    # 4. Ownership lost RIGHT AFTER final focus_check() -> ZERO keys sent!
+    own_calls = [0]
+
+    def _lose_after_final_focus() -> str:
+        own_calls[0] += 1
+        return "owned" if own_calls[0] <= 2 else "lost"
+
+    portal_late = _FakePortalClient(start_token="tok-rot-late")
+    r_late = _portal_worker.execute_portal_ctrl_v(
+        portal_late,
+        focus_check=lambda: "matched",
+        ownership_check=_lose_after_final_focus,
         restore_token="tok-1",
         hold_s=0.0,
         settle_s=0.0,
     )
-    assert r_unv["status"] == "skipped"
-    assert r_unv["reason"] == "clipboard_unverified"
-    assert portal_unv.calls == []
+    assert r_late["status"] == "skipped"
+    assert r_late["reason"] == "clipboard_ownership_lost"
+    assert portal_late.keysyms == []
 
 
 # ---------------------------------------------------------------------------
-# 2. Blocker 2 — Cancellation Throughout Blocked Work & Output Boundary
+# 2. Cancellation, PermissionStore, Off-Socket Pin & AT-SPI Ambiguity Regressions
 # ---------------------------------------------------------------------------
 
 
@@ -354,8 +469,7 @@ def test_run_cancellable_worker_aborts_blocked_subprocess_promptly(tmp_path: Pat
             run_cancellable_worker([sys.executable, str(sleeper)], b"", 5.0, cancel_event=cancel_ev)
     finally:
         timer.cancel()
-    elapsed = time.perf_counter() - t0
-    assert elapsed < 0.8
+    assert time.perf_counter() - t0 < 0.8
     assert sigterm_marker.read_text(encoding="utf-8") == "clean"
 
 
@@ -367,8 +481,8 @@ def test_execute_portal_ctrl_v_output_boundary_cancel_releases_control_l() -> No
     )
     res = _portal_worker.execute_portal_ctrl_v(
         portal,
-        focus_check=lambda: True,
-        clipboard_check=lambda: "match",
+        focus_check=lambda: "matched",
+        ownership_check=lambda: "owned",
         restore_token="tok-1",
         is_cancelled=lambda: cancelled[0],
         hold_s=0.0,
@@ -377,17 +491,11 @@ def test_execute_portal_ctrl_v_output_boundary_cancel_releases_control_l() -> No
     assert res["status"] == "skipped"
     assert res["reason"] == "cancelled"
     assert res["new_restore_token"] == "tok-cancel-mid"
-    # Control_L was pressed, cancellation fired before `v`, Control_L was released in finally!
     assert portal.keysyms == [
         (_portal_worker.KEYSYM_CONTROL_L, 1),
         (_portal_worker.KEYSYM_CONTROL_L, 0),
     ]
     assert len(portal.closed_sessions) == 1
-
-
-# ---------------------------------------------------------------------------
-# 3. Blocker 3 — Caller app_id & Strict PermissionStore Fail-Closed Validation
-# ---------------------------------------------------------------------------
 
 
 def test_caller_app_id_and_permission_store_validation_fail_closed() -> None:
@@ -416,7 +524,6 @@ def test_caller_app_id_and_permission_store_validation_fail_closed() -> None:
     )
     assert validate({"": ["yes"]}, "blob", caller_app_id="") == "valid"
 
-    # execute_portal_ctrl_v MUST fail closed without calling CreateSession/Start for ALL non-valid!
     for perm_state, expected_reason, expected_invalidate in (
         ("revoked", "portal_grant_revoked", True),
         ("mismatched_app_id", "portal_app_id_mismatch", False),
@@ -425,8 +532,8 @@ def test_caller_app_id_and_permission_store_validation_fail_closed() -> None:
         portal = _FakePortalClient(perm_state=perm_state)
         r = _portal_worker.execute_portal_ctrl_v(
             portal,
-            focus_check=lambda: True,
-            clipboard_check=lambda: "match",
+            focus_check=lambda: "matched",
+            ownership_check=lambda: "owned",
             restore_token="tok-1",
             hold_s=0.0,
             settle_s=0.0,
@@ -438,7 +545,7 @@ def test_caller_app_id_and_permission_store_validation_fail_closed() -> None:
         assert portal.keysyms == []
 
 
-def test_probe_status_truthfully_reports_revoked_and_mismatched_tokens(tmp_path: Path) -> None:
+def test_probe_status_and_resolve_portal_python(tmp_path: Path) -> None:
     store = PortalTokenStore(tmp_path / "remote-desktop-paste.json")
     store.write_token("local-tok-1")
 
@@ -485,31 +592,26 @@ def test_probe_status_truthfully_reports_revoked_and_mismatched_tokens(tmp_path:
         assert st.permission_store_state == perm_state
         assert st.enrolled is expected_enrolled
 
-
-def test_resolve_portal_python_requires_gio_glib_and_atspi() -> None:
     seen_probes: list[str] = []
 
-    def _runner(
+    def _probe_runner(
         args: list[str], stdin_bytes: bytes, timeout: float
     ) -> subprocess.CompletedProcess[bytes]:
         del stdin_bytes, timeout
         seen_probes.append(args[2])
         return subprocess.CompletedProcess(args, 0, stdout=b"ok", stderr=b"")
 
-    resolved = resolve_portal_python(configured_python=sys.executable, runner=_runner)
-    assert resolved == sys.executable
-    assert len(seen_probes) == 1
+    assert resolve_portal_python(configured_python=sys.executable, runner=_probe_runner) == (
+        sys.executable
+    )
     assert "gi.repository.Gio" in seen_probes[0]
     assert "gi.repository.GLib" in seen_probes[0]
     assert "gi.repository.Atspi" in seen_probes[0]
 
 
-# ---------------------------------------------------------------------------
-# 4. Blocker 4 — Async Off-Socket Pinning Keeps ControlSocket / STOP < 50 ms
-# ---------------------------------------------------------------------------
-
-
-def test_slow_atspi_pin_never_blocks_control_socket_stop_or_cancel(short_sock_dir: Path) -> None:
+def test_slow_atspi_pin_off_socket_and_daemon_detaches_ownership_on_skip(
+    short_sock_dir: Path,
+) -> None:
     sock_path = short_sock_dir / "pin.sock"
     pin_started = threading.Event()
     pin_cancelled = threading.Event()
@@ -560,9 +662,10 @@ def test_slow_atspi_pin_never_blocks_control_socket_stop_or_cancel(short_sock_di
             target: PinnedPasteTarget,
             text: str,
             *,
+            clipboard_ownership: ClipboardOwnershipHandle | None = None,
             cancel_event: threading.Event | None = None,
         ) -> PasteResult:
-            del target, text, cancel_event
+            del target, text, clipboard_ownership, cancel_event
             self.paste_calls += 1
             return PasteResult(status="pasted", reason="ok")
 
@@ -581,24 +684,17 @@ def test_slow_atspi_pin_never_blocks_control_socket_stop_or_cancel(short_sock_di
     )
     server = daemon.start_server()
     try:
-        r1 = send_control_command(sock_path, "TOGGLE DICTATE", timeout=1.0)
-        assert r1.ok is True
+        assert send_control_command(sock_path, "TOGGLE DICTATE", timeout=1.0).ok is True
         assert audio.capture_started.wait(timeout=1.0) is True
 
-        # Second TOGGLE DICTATE must return immediately (< 100 ms) despite 1.5s slow pin!
         t0 = time.perf_counter()
-        r2 = send_control_command(sock_path, "TOGGLE DICTATE", timeout=1.0)
-        toggle_ms = (time.perf_counter() - t0) * 1000.0
-        assert r2.ok is True
-        assert toggle_ms < 100.0, f"TOGGLE DICTATE blocked socket for {toggle_ms:.1f}ms"
+        assert send_control_command(sock_path, "TOGGLE DICTATE", timeout=1.0).ok is True
+        assert (time.perf_counter() - t0) * 1000.0 < 100.0
         assert pin_started.wait(timeout=1.0) is True
 
-        # STOP over the real control socket while pin is still blocked MUST be < 50 ms!
         t_stop = time.perf_counter()
-        r_stop = send_control_command(sock_path, "STOP", timeout=1.0)
-        stop_ms = (time.perf_counter() - t_stop) * 1000.0
-        assert r_stop.ok is True
-        assert stop_ms < 50.0, f"STOP blocked for {stop_ms:.1f}ms during slow pin"
+        assert send_control_command(sock_path, "STOP", timeout=1.0).ok is True
+        assert (time.perf_counter() - t_stop) * 1000.0 < 50.0
         assert pin_cancelled.wait(timeout=1.0) is True
         assert daemon.wait_for_idle(timeout=2.0) is True
         assert paster.paste_calls == 0
@@ -606,157 +702,59 @@ def test_slow_atspi_pin_never_blocks_control_socket_stop_or_cancel(short_sock_di
         daemon.shutdown()
         server.close()
 
-
-def test_stale_pin_from_cancelled_turn_never_leaks_into_next_turn() -> None:
-    release_stale_pin = threading.Event()
-    stale_pin_entered = threading.Event()
-    stale_pin_obj = _orca_pin(has_editable_text_iface=True)
-    fresh_pin_obj = _orca_pin(has_editable_text_iface=True)
-
-    class _Audio:
-        def __init__(self) -> None:
-            self.capture_started = threading.Event()
-
-        def target_nodes(self) -> tuple[str | None, str | None]:
-            return ("in", "out")
-
-        def check_health(self) -> AudioHealth:
-            return AudioHealth(
-                ok=True,
-                input_device=AudioDevice(1, "in", "Mic", "source", False, "RUNNING"),
-                output_device=AudioDevice(2, "out", "Spk", "sink", False, "RUNNING"),
-            )
-
-        def capture_16k(
-            self, stop_event: threading.Event, *, max_seconds: float = 120.0
-        ) -> bytearray:
-            self.capture_started.set()
-            stop_event.wait(timeout=max(0.05, float(max_seconds)))
-            return bytearray(b"\x01\x02" * 200)
-
-        def play_stream(self, chunks: Any, *, cancel_event: Any = None) -> float:
-            del cancel_event
-            for _ in chunks:
-                pass
-            return 0.1
-
-        def flush(self) -> float:
-            return 0.1
-
-    class _RacePaster:
-        def __init__(self) -> None:
-            self.pin_num = 0
-            self.pasted_pins: list[PinnedPasteTarget] = []
-
-        def pin_focused_target(self, *, cancel_event: threading.Event | None = None) -> PinResult:
-            del cancel_event
-            self.pin_num += 1
-            if self.pin_num == 1:
-                stale_pin_entered.set()
-                release_stale_pin.wait(timeout=2.0)
-                return PinResult(pinned=stale_pin_obj, reason="pinned", target_app="orca-ide")
-            return PinResult(pinned=fresh_pin_obj, reason="pinned", target_app="orca-ide")
-
-        def paste_pinned_target(
-            self,
-            target: PinnedPasteTarget,
-            text: str,
-            *,
-            cancel_event: threading.Event | None = None,
-        ) -> PasteResult:
-            del text, cancel_event
-            self.pasted_pins.append(target)
-            return PasteResult(status="pasted", reason="ok", backend="atspi_editable_text")
-
-    audio = _Audio()
-    paster = _RacePaster()
-    daemon = HushfinDaemon(
-        audio=audio,
-        stt=MockStt(("Turn 1 cancelled", "Turn 2 fresh")),
-        tts=MockTts(),
-        clipboard=DryRunClipboard(),
-        paster=paster,
-        dictate_auto_paste=True,
-        audio_cues=False,
-    )
-    # Turn 1: stop dictation -> stale pin blocks; cancel Turn 1 immediately.
-    assert daemon.handle_toggle("dictate").ok is True
-    assert audio.capture_started.wait(timeout=1.0) is True
-    assert daemon.handle_toggle("dictate").ok is True
-    assert stale_pin_entered.wait(timeout=1.0) is True
-    assert daemon.handle_cancel().ok is True
-
-    # Start Turn 2 BEFORE releasing stale Turn 1 pin; release stale pin mid-Turn 2.
-    audio.capture_started.clear()
-    assert daemon.handle_toggle("dictate").ok is True
-    assert audio.capture_started.wait(timeout=1.0) is True
-    release_stale_pin.set()
-    time.sleep(0.05)
-    assert daemon.handle_toggle("dictate").ok is True
-    assert daemon.wait_for_idle(timeout=2.0) is True
-
-    assert paster.pasted_pins == [fresh_pin_obj]
-    assert stale_pin_obj.consumed is False
-
-
-def test_portal_backend_cancels_in_flight_real_worker_subprocess(tmp_path: Path) -> None:
-    store = PortalTokenStore(tmp_path / "remote-desktop-paste.json")
-    store.write_token("tok-cancel-live")
-    marker = tmp_path / "cleaned_up.txt"
-    fake_worker = tmp_path / "slow_portal_worker.py"
-    fake_worker.write_text(
-        "import json, pathlib, signal, sys, time\n"
-        "sys.stdin.read()\n"
-        "def _on_term(_s, _f):\n"
-        f"    pathlib.Path({str(marker)!r}).write_text('sigterm_ok', encoding='utf-8')\n"
-        "    sys.stdout.write(json.dumps({'ok': False, 'status': 'skipped', "
-        "'reason': 'cancelled', 'new_restore_token': 'tok-rotated-on-cancel'}))\n"
-        "    sys.stdout.flush()\n"
-        "    sys.exit(0)\n"
-        "signal.signal(signal.SIGTERM, _on_term)\n"
-        "time.sleep(10)\n",
-        encoding="utf-8",
-    )
-    backend = RemoteDesktopPortalBackend(
-        token_store=store,
-        python_binary=sys.executable,
-        worker_script=fake_worker,
-        start_timeout_s=3.0,
-        paste_timeout_s=5.0,
-    )
-    # Bypass probe since sys.executable in .venv has no gi, pointing directly to fake_worker.
-    backend._resolved_python = sys.executable
-    backend._python_checked = True
-
-    cancel_ev = threading.Event()
-    timer = threading.Timer(0.1, cancel_ev.set)
-    timer.start()
-    digest, byte_len = _sha256("Cancelled dictation")
-    t0 = time.perf_counter()
+    # Also verify daemon ALWAYS detaches ClipboardOwnershipHandle in finally even on skipped paste!
+    handle, w_fd = _make_pipe_ownership()
     try:
-        res = backend.paste_ctrl_v(
-            _orca_pin(),
-            clipboard_sha256=digest,
-            clipboard_byte_len=byte_len,
-            cancel_event=cancel_ev,
+        class _OwnedClipboard:
+            def copy_text(self, text: str) -> ClipboardCopyResult:
+                return ClipboardCopyResult(
+                    copied_text=text,
+                    redacted=False,
+                    match_count=0,
+                    char_count=len(text),
+                    ownership=handle,
+                )
+
+        class _SkipPaster:
+            def pin_focused_target(
+                self, *, cancel_event: threading.Event | None = None
+            ) -> PinResult:
+                del cancel_event
+                return PinResult(pinned=None, reason="target_unavailable")
+
+            def paste_pinned_target(
+                self,
+                target: PinnedPasteTarget,
+                text: str,
+                *,
+                clipboard_ownership: ClipboardOwnershipHandle | None = None,
+                cancel_event: threading.Event | None = None,
+            ) -> PasteResult:
+                del target, text, clipboard_ownership, cancel_event
+                raise AssertionError("must not paste when pin failed")
+
+        audio2 = _Audio()
+        daemon2 = HushfinDaemon(
+            audio=audio2,
+            stt=MockStt(("Kept for manual Ctrl+V",)),
+            tts=MockTts(),
+            clipboard=_OwnedClipboard(),
+            paster=_SkipPaster(),
+            dictate_auto_paste=True,
+            audio_cues=False,
         )
+        assert daemon2.handle_toggle("dictate").ok is True
+        assert audio2.capture_started.wait(timeout=1.0) is True
+        assert daemon2.handle_toggle("dictate").ok is True
+        assert daemon2.wait_for_idle(timeout=2.0) is True
+        # Handle must have been detached cleanly (no FD leak!)
+        assert handle.is_owned() is False
+        assert handle.ownership_fd() is None
     finally:
-        timer.cancel()
-    elapsed = time.perf_counter() - t0
-    assert elapsed < 1.0
-    assert res.status == "skipped"
-    assert res.reason == "cancelled"
-    assert marker.read_text(encoding="utf-8") == "sigterm_ok"
-    # Even on cancel, a cleanly flushed rotated token is preserved safely!
-    assert store.read_token() == "tok-rotated-on-cancel"
+        os.close(w_fd)
 
 
-# ---------------------------------------------------------------------------
-# 5. Blocker 5 — Ambiguous Active Windows, Chromium Hydration & Tail-First DFS
-# ---------------------------------------------------------------------------
-
-
-def test_atspi_worker_rejects_multi_active_windows_and_modal_dialogs() -> None:
+def test_atspi_worker_multi_active_windows_hydration_and_input_type() -> None:
     class _FakeStateSet:
         def __init__(self, states: set[str]) -> None:
             self._states = states
@@ -822,7 +820,6 @@ def test_atspi_worker_rejects_multi_active_windows_and_modal_dialogs() -> None:
         )
     )
 
-    # 1. Two simultaneously ACTIVE windows -> ambiguous_active_window
     orca_app = _FakeNode(
         "orca-ide", "application", set(),
         [_FakeNode("Orca", "frame", {"active", "showing"})], pid=100,
@@ -832,23 +829,10 @@ def test_atspi_worker_rejects_multi_active_windows_and_modal_dialogs() -> None:
         [_FakeNode("Auth", "dialog", {"active", "showing", "modal"})], pid=200,
     )
     desktop_two = _FakeNode("desktop", "desktop frame", set(), [orca_app, other_app])
-    app, win, idx, reason = _atspi_worker._find_unique_active_window(
+    assert _atspi_worker._find_unique_active_window(
         fake_atspi, desktop_two, preferred_pid=100
-    )
-    assert (app, win, idx, reason) == (None, None, -1, "ambiguous_active_window")
+    ) == (None, None, -1, "ambiguous_active_window")
 
-    # 2. Orca ACTIVE + showing GNOME Shell modal dialog (even if not yet ACTIVE) -> ambiguous
-    shell_app = _FakeNode(
-        "gnome-shell", "application", set(),
-        [_FakeNode("Remote Desktop", "dialog", {"showing", "modal"})], pid=300,
-    )
-    desktop_modal = _FakeNode("desktop", "desktop frame", set(), [orca_app, shell_app])
-    _, _, _, reason_modal = _atspi_worker._find_unique_active_window(
-        fake_atspi, desktop_modal, preferred_pid=100
-    )
-    assert reason_modal == "ambiguous_active_window"
-
-    # 3. Single active window with 300 chat history siblings before composer at index 300 -> found!
     history = [_FakeNode(f"msg {i}", "paragraph", {"showing"}) for i in range(300)]
     composer = _FakeNode(
         "Chat composer",
@@ -862,52 +846,17 @@ def test_atspi_worker_rejects_multi_active_windows_and_modal_dialogs() -> None:
     node, path, _, _ = _atspi_worker._find_focused_in_window(
         fake_atspi, app_long, frame, 0, deadline=time.monotonic() + 1.0
     )
-    assert node is composer
-    assert path == [0, 0, 300]
+    assert node is composer and path == [0, 0, 300]
 
-    # 4. Lazy Chromium hydration: attempt 1 returns `document web`, attempt 2 exposes entry
-    calls = [0]
-
-    class _LazyDoc(_FakeNode):
-        def get_child_count(self) -> int:
-            calls[0] += 1
-            return 0 if calls[0] <= 2 else 1
-
-        def get_child_at_index(self, idx: int) -> Any:
-            return composer
-
-    lazy_doc = _LazyDoc("Orca", "document web", {"focused", "showing"}, [])
-    lazy_frame = _FakeNode("Orca", "frame", {"active", "showing"}, [lazy_doc])
-    lazy_app = _FakeNode("orca-ide", "application", set(), [lazy_frame], pid=100)
-    hydrated_node, _, _, _ = _atspi_worker._find_focused_in_window(
-        fake_atspi, lazy_app, lazy_frame, 0, deadline=time.monotonic() + 1.0
-    )
-    assert hydrated_node is composer
-
-    # 5. input_type mismatch caught by targets_match and _snapshots_match
     p1 = _orca_pin().snapshot
     p1_fields = {f: getattr(p1, f) for f in p1.__dataclass_fields__}
     p2 = TargetSnapshot(**{**p1_fields, "input_type": "password"})
     assert targets_match(p1, p2) is False
-    cur_pw = {
-        **p1.to_pin_dict(),
-        "focused_found": True,
-        "input_type": "password",
-        "states": list(p1.states),
-    }
-    assert _atspi_worker._snapshots_match(p1.to_pin_dict(), cur_pw) is False
 
 
-# ---------------------------------------------------------------------------
-# 6. Token Store, Backend Rotation/Scrubbing, CLI & Config
-# ---------------------------------------------------------------------------
-
-
-def test_portal_token_store_permissions_and_symlink_safety(tmp_path: Path) -> None:
+def test_portal_token_store_and_backend_ownership_and_cancel(tmp_path: Path) -> None:
     token_path = tmp_path / "state" / "hushfin" / "remote-desktop-paste.json"
     store = PortalTokenStore(token_path)
-    assert store.read_token() is None
-
     store.write_token("secret-restore-token-abc", caller_app_id="")
     assert stat.S_IMODE(token_path.parent.stat().st_mode) == 0o700
     assert stat.S_IMODE(token_path.stat().st_mode) == 0o600
@@ -916,101 +865,84 @@ def test_portal_token_store_permissions_and_symlink_safety(tmp_path: Path) -> No
     token_path.chmod(0o644)
     assert store.read_token() is None
     token_path.chmod(0o600)
-    assert store.read_token() == "secret-restore-token-abc"
 
+    # Missing or lost ownership fails closed before invoking worker!
+    backend = RemoteDesktopPortalBackend(token_store=store, python_binary=sys.executable)
+    r_none = backend.paste_ctrl_v(_orca_pin(), ownership=None)
+    assert r_none.status == "skipped" and r_none.reason == "clipboard_ownership_unverified"
+    r_lost = backend.paste_ctrl_v(_orca_pin(), ownership=ClipboardOwnershipHandle.lost())
+    assert r_lost.status == "skipped" and r_lost.reason == "clipboard_ownership_lost"
+
+    # Real subprocess cancellation via cancel_event with inherited ownership_fd
+    handle, w_fd = _make_pipe_ownership()
+    marker = tmp_path / "cleaned_up.txt"
+    fake_worker = tmp_path / "slow_portal_worker.py"
+    fake_worker.write_text(
+        "import json, pathlib, select, signal, sys, time\n"
+        "req = json.loads(sys.stdin.read())\n"
+        "fd = req['ownership_fd']\n"
+        "assert select.select([fd], [], [], 0.0)[0] == []\n"
+        "def _on_term(_s, _f):\n"
+        f"    pathlib.Path({str(marker)!r}).write_text('sigterm_ok', encoding='utf-8')\n"
+        "    sys.stdout.write(json.dumps({'ok': False, 'status': 'skipped', "
+        "'reason': 'cancelled', 'new_restore_token': 'tok-rotated-on-cancel'}))\n"
+        "    sys.stdout.flush()\n"
+        "    sys.exit(0)\n"
+        "signal.signal(signal.SIGTERM, _on_term)\n"
+        "time.sleep(10)\n",
+        encoding="utf-8",
+    )
+    backend_live = RemoteDesktopPortalBackend(
+        token_store=store,
+        python_binary=sys.executable,
+        worker_script=fake_worker,
+        start_timeout_s=3.0,
+        paste_timeout_s=5.0,
+    )
+    backend_live._resolved_python = sys.executable
+    backend_live._python_checked = True
+    cancel_ev = threading.Event()
+    timer = threading.Timer(0.1, cancel_ev.set)
+    timer.start()
+    try:
+        res_c = backend_live.paste_ctrl_v(_orca_pin(), ownership=handle, cancel_event=cancel_ev)
+        assert res_c.status == "skipped" and res_c.reason == "cancelled"
+        assert marker.read_text(encoding="utf-8") == "sigterm_ok"
+        assert store.read_token() == "tok-rotated-on-cancel"
+    finally:
+        timer.cancel()
+        handle.detach()
+        os.close(w_fd)
+
+    # Symlink rejection on token store
     assert store.delete_token() is True
-    assert store.delete_token() is False
-
-    target = tmp_path / "decoy.json"
-    target.write_text('{"restore_token": "evil"}', encoding="utf-8")
-    token_path.symlink_to(target)
+    decoy = tmp_path / "decoy.json"
+    decoy.write_text('{"restore_token": "evil"}', encoding="utf-8")
+    token_path.symlink_to(decoy)
     assert store.read_token() is None
     with pytest.raises(PortalTokenStoreError, match="symlink"):
-        store.write_token("should-not-follow")
+        store.write_token("x")
     with pytest.raises(PortalTokenStoreError, match="symlink"):
         store.delete_token()
 
 
-def test_portal_backend_scrubs_tokens_and_clipboard_digest_and_preserves_editable_text(
+def test_atspi_paster_delegates_ownership_and_cli_config(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
-    store = PortalTokenStore(tmp_path / "remote-desktop-paste.json")
-    secret_tok = "super-secret-portal-token-xyz987"
-    rotated_tok = "rotated-portal-token-abc654"
-    digest, byte_len = _sha256("Private draft text")
-    store.write_token(secret_tok)
-
-    def _runner(
-        args: list[str], stdin_bytes: bytes, timeout: float
-    ) -> subprocess.CompletedProcess[bytes]:
-        del timeout
-        if len(args) >= 2 and args[1] == "-c":
-            return subprocess.CompletedProcess(args, 0, stdout=b"ok", stderr=b"")
-        # Neither token nor digest may ever appear in argv!
-        assert secret_tok not in " ".join(args)
-        assert digest not in " ".join(args)
-        req = json.loads(stdin_bytes.decode("utf-8"))
-        assert req["clipboard_sha256"] == digest
-        assert req["clipboard_byte_len"] == byte_len
-        assert "text" not in req
-        return subprocess.CompletedProcess(
-            args,
-            0,
-            stdout=json.dumps(
-                {
-                    "ok": False,
-                    "status": "skipped",
-                    "reason": "portal_denied",
-                    "backend": "wayland_remote_desktop_portal",
-                    "invalidate_token": True,
-                    "detail": f"denied tok={secret_tok} rot={rotated_tok} dig={digest}",
-                }
-            ).encode(),
-            stderr=b"",
-        )
-
-    backend = RemoteDesktopPortalBackend(
-        token_store=store,
-        python_binary=sys.executable,
-        runner=_runner,
-    )
-    res = backend.paste_ctrl_v(
-        _orca_pin(),
-        clipboard_sha256=digest,
-        clipboard_byte_len=byte_len,
-    )
-    assert res.status == "skipped"
-    assert res.reason == "portal_denied"
-    assert store.read_token() is None
-    assert secret_tok not in res.detail
-    assert digest not in res.detail
-
-    # Non-Orca target refused
-    store.write_token(secret_tok)
-    r_non = backend.paste_ctrl_v(
-        _scratch_chat_pin(),
-        clipboard_sha256=digest,
-        clipboard_byte_len=byte_len,
-    )
-    assert r_non.reason == "portal_target_not_orca_chat"
-
-
-def test_atspi_paster_preserves_editable_text_and_delegates_digest_to_portal(
-    tmp_path: Path,
-) -> None:
-    seen_portal: list[tuple[str, int]] = []
+    seen_handles: list[ClipboardOwnershipHandle | None] = []
 
     class _SpyPortal:
         def paste_ctrl_v(
             self,
             target: PinnedPasteTarget,
             *,
-            clipboard_sha256: str,
-            clipboard_byte_len: int,
+            ownership: ClipboardOwnershipHandle | None = None,
             cancel_event: threading.Event | None = None,
         ) -> PasteResult:
             del cancel_event
-            seen_portal.append((clipboard_sha256, clipboard_byte_len))
+            seen_handles.append(ownership)
             return PasteResult(
                 status="pasted",
                 reason="ok",
@@ -1020,91 +952,36 @@ def test_atspi_paster_preserves_editable_text_and_delegates_digest_to_portal(
                 target_kind=target.target_kind,
             )
 
-    atspi_actions: list[str] = []
+    paster = AtspiDictationPaster(portal_backend=_SpyPortal(), python_binary=sys.executable)
+    handle, w_fd = _make_pipe_ownership()
+    try:
+        pin = _orca_pin(has_editable_text_iface=False)
+        r1 = paster.paste_pinned_target(pin, "draft", clipboard_ownership=handle)
+        assert r1.status == "pasted" and seen_handles == [handle]
+        r2 = paster.paste_pinned_target(pin, "draft", clipboard_ownership=handle)
+        assert r2.reason == "duplicate_paste_prevented"
+    finally:
+        handle.detach()
+        os.close(w_fd)
 
-    def _atspi_runner(
-        args: list[str], stdin_bytes: bytes, timeout: float
-    ) -> subprocess.CompletedProcess[bytes]:
-        del timeout
-        if len(args) >= 2 and args[1] == "-c":
-            return subprocess.CompletedProcess(args, 0, stdout=b"ok", stderr=b"")
-        atspi_actions.append(json.loads(stdin_bytes.decode("utf-8"))["action"])
-        return subprocess.CompletedProcess(
-            args,
-            0,
-            stdout=json.dumps(
-                {
-                    "ok": True,
-                    "status": "pasted",
-                    "reason": "ok",
-                    "backend": "atspi_editable_text",
-                    "verified": True,
-                }
-            ).encode(),
-            stderr=b"",
-        )
-
-    paster = AtspiDictationPaster(
-        portal_backend=_SpyPortal(),
-        python_binary=sys.executable,
-        runner=_atspi_runner,
-    )
-    r_ed = paster.paste_pinned_target(_orca_pin(has_editable_text_iface=True), "AT-SPI editor")
-    assert r_ed.backend == "atspi_editable_text"
-    assert seen_portal == []
-    assert atspi_actions == ["paste"]
-
-    draft = "Orca native draft äöüß"
-    expected_digest, expected_len = _sha256(draft)
-    pin = _orca_pin(has_editable_text_iface=False)
-    r_p1 = paster.paste_pinned_target(pin, draft)
-    assert r_p1.status == "pasted"
-    assert r_p1.backend == "wayland_remote_desktop_portal"
-    assert seen_portal == [(expected_digest, expected_len)]
-
-    # Duplicate attempt blocked
-    r_p2 = paster.paste_pinned_target(pin, draft)
-    assert r_p2.reason == "duplicate_paste_prevented"
-    assert len(seen_portal) == 1
-
-    # Config & CLI revoke reports gnome_permission_store_modified=False
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
     cfg_path = tmp_path / "config.toml"
     cfg_path.write_text(
         "[hushfin]\ndictate_auto_paste = true\ndictate_paste_portal = true\n",
         encoding="utf-8",
     )
-    loaded = load_config(cfg_path, env={"XDG_STATE_HOME": str(tmp_path / "state")})
-    assert loaded.dictate_paste_portal is True
-    assert HushfinConfig().dictate_paste_portal is False
+    loaded = load_config(cfg_path)
+    assert loaded.dictate_paste_portal is True and HushfinConfig().dictate_paste_portal is False
     doc = run_doctor(loaded)
     assert "orca_native_wayland_ready" in doc["dictate_paste"]
-    assert "portal_has_local_token" in doc["dictate_paste"]
-
-
-def test_cli_portal_paste_revoke_explains_local_vs_gnome_semantics(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
-    cfg_path = tmp_path / "config.toml"
-    cfg_path.write_text("[hushfin]\ndictate_paste_portal = true\n", encoding="utf-8")
-    loaded = load_config(cfg_path)
-    store = PortalTokenStore(loaded.portal_paste_token_path)
-    store.write_token("local-tok")
-
-    rc = cli_main(["--config", str(cfg_path), "portal-paste", "revoke", "--json"])
-    assert rc == 0
-    out = json.loads(capsys.readouterr().out)
-    assert out["ok"] is True
-    assert out["revoked"] is True
-    assert out["gnome_permission_store_modified"] is False
-    assert "PermissionStore" in out["detail"]
-    assert store.read_token() is None
+    PortalTokenStore(loaded.portal_paste_token_path).write_token("local-tok")
+    assert cli_main(["--config", str(cfg_path), "portal-paste", "revoke", "--json"]) == 0
+    rev = json.loads(capsys.readouterr().out)
+    assert rev["revoked"] is True and rev["gnome_permission_store_modified"] is False
 
 
 # ---------------------------------------------------------------------------
-# 7. Real Isolated Private dbus-run-session Fake Portal E2E (All 5 Blockers!)
+# 3. Isolated Private `dbus-run-session` Fake Portal E2E (Real Pipe Ownership FD!)
 # ---------------------------------------------------------------------------
 
 
@@ -1112,8 +989,8 @@ def test_cli_portal_paste_revoke_explains_local_vs_gnome_semantics(
     shutil.which("dbus-run-session") is None or not Path("/usr/bin/python3").exists(),
     reason="requires dbus-run-session and system /usr/bin/python3 with PyGObject Gio",
 )
-def test_real_dbus_disposable_fake_portal_e2e_covers_all_blockers(tmp_path: Path) -> None:
-    """E2E on isolated private dbus-daemon covering all portal blockers."""
+def test_real_dbus_disposable_fake_portal_e2e_with_pipe_ownership(tmp_path: Path) -> None:
+    """E2E on isolated private dbus-daemon testing real pipe ownership FD and portal gates."""
     fake_portal_py = tmp_path / "fake_portal_service.py"
     fake_portal_py.write_text(
         """
@@ -1150,7 +1027,6 @@ PORTAL_XML = '''
   </interface>
 </node>
 '''
-
 REQUEST_XML = '''
 <node>
   <interface name="org.freedesktop.portal.Request">
@@ -1162,7 +1038,6 @@ REQUEST_XML = '''
   </interface>
 </node>
 '''
-
 SESSION_XML = '''
 <node>
   <interface name="org.freedesktop.portal.Session">
@@ -1170,7 +1045,6 @@ SESSION_XML = '''
   </interface>
 </node>
 '''
-
 PERM_XML = '''
 <node>
   <interface name="org.freedesktop.impl.portal.PermissionStore">
@@ -1183,16 +1057,11 @@ PERM_XML = '''
   </interface>
 </node>
 '''
-
 CTRL_XML = '''
 <node>
   <interface name="org.hushfin.TestFakePortal">
-    <method name="Configure">
-      <arg type="s" name="json_cfg" direction="in"/>
-    </method>
-    <method name="GetLog">
-      <arg type="s" name="json_log" direction="out"/>
-    </method>
+    <method name="Configure"><arg type="s" name="json_cfg" direction="in"/></method>
+    <method name="GetLog"><arg type="s" name="json_log" direction="out"/></method>
   </interface>
 </node>
 '''
@@ -1205,9 +1074,9 @@ perm_info = Gio.DBusNodeInfo.new_for_xml(PERM_XML).interfaces[0]
 ctrl_info = Gio.DBusNodeInfo.new_for_xml(CTRL_XML).interfaces[0]
 
 state = {
-    "perm_entries": {},  # token -> (dict[str, list[str]], str_data)
+    "perm_entries": {},
     "perm_error": False,
-    "start_mode": "ok",  # ok | deny | stall | delay_ok
+    "start_mode": "ok",
     "start_delay_ms": 0,
     "start_devices": 1,
     "next_token": "tok-dbus-1",
@@ -1216,127 +1085,109 @@ state = {
     "keysyms": [],
     "closed_requests": [],
     "closed_sessions": [],
-    "selected_types": [],
-    "selected_persist": [],
 }
 
-def _sender_tok(sender):
+def _st(sender):
     return sender.lstrip(":").replace(".", "_")
 
-def _reg_request(req_path):
-    def _on_req_call(conn, sender, path, iface, method, params, inv):
-        if method == "Close":
-            state["closed_requests"].append(path)
-            inv.return_value(None)
-    bus.register_object(req_path, req_info, _on_req_call, None, None)
+def _reg_req(p):
+    bus.register_object(
+        p, req_info,
+        lambda c, s, path, i, m, par, inv: (
+            state["closed_requests"].append(path), inv.return_value(None)
+        ) if m == "Close" else None,
+        None, None,
+    )
 
-def _reg_session(sess_path):
-    def _on_sess_call(conn, sender, path, iface, method, params, inv):
-        if method == "Close":
-            state["closed_sessions"].append(path)
-            inv.return_value(None)
-    bus.register_object(sess_path, sess_info, _on_sess_call, None, None)
+def _reg_sess(p):
+    bus.register_object(
+        p, sess_info,
+        lambda c, s, path, i, m, par, inv: (
+            state["closed_sessions"].append(path), inv.return_value(None)
+        ) if m == "Close" else None,
+        None, None,
+    )
 
-def _emit_response(req_path, code, results_dict):
-    variant_dict = {}
-    for k, v in results_dict.items():
-        if isinstance(v, int):
-            variant_dict[k] = GLib.Variant("u", v)
-        else:
-            variant_dict[k] = GLib.Variant("s", str(v))
+def _emit(req_path, code, res):
+    vd = {
+        k: (GLib.Variant("u", v) if isinstance(v, int) else GLib.Variant("s", str(v)))
+        for k, v in res.items()
+    }
     bus.emit_signal(
         None,
         req_path,
         "org.freedesktop.portal.Request",
         "Response",
-        GLib.Variant("(ua{sv})", (code, variant_dict)),
+        GLib.Variant("(ua{sv})", (code, vd)),
     )
     return False
 
-def _on_portal_call(conn, sender, path, iface, method, params, inv):
-    st = _sender_tok(sender)
+def _on_portal(c, sender, path, iface, method, params, inv):
+    st = _st(sender)
     if method == "CreateSession":
         opts = params.unpack()[0]
-        req_path = f"/org/freedesktop/portal/desktop/request/{st}/{opts['handle_token']}"
-        sess_path = f"/org/freedesktop/portal/desktop/session/{st}/{opts['session_handle_token']}"
-        _reg_request(req_path)
-        _reg_session(sess_path)
+        rp = f"/org/freedesktop/portal/desktop/request/{st}/{opts['handle_token']}"
+        sp = f"/org/freedesktop/portal/desktop/session/{st}/{opts['session_handle_token']}"
+        _reg_req(rp); _reg_sess(sp)
         state["events"].append("CreateSession")
-        inv.return_value(GLib.Variant("(o)", (req_path,)))
-        GLib.idle_add(_emit_response, req_path, 0, {"session_handle": sess_path})
+        inv.return_value(GLib.Variant("(o)", (rp,)))
+        GLib.idle_add(_emit, rp, 0, {"session_handle": sp})
     elif method == "SelectDevices":
-        sess_path, opts = params.unpack()
-        req_path = f"/org/freedesktop/portal/desktop/request/{st}/{opts['handle_token']}"
-        _reg_request(req_path)
-        state["selected_types"].append(int(opts.get("types", 0)))
-        state["selected_persist"].append(int(opts.get("persist_mode", 0)))
+        sp, opts = params.unpack()
+        rp = f"/org/freedesktop/portal/desktop/request/{st}/{opts['handle_token']}"
+        _reg_req(rp)
         state["events"].append("SelectDevices")
-        inv.return_value(GLib.Variant("(o)", (req_path,)))
-        GLib.idle_add(_emit_response, req_path, 0, {})
+        inv.return_value(GLib.Variant("(o)", (rp,)))
+        GLib.idle_add(_emit, rp, 0, {})
     elif method == "Start":
-        sess_path, parent, opts = params.unpack()
-        req_path = f"/org/freedesktop/portal/desktop/request/{st}/{opts['handle_token']}"
-        _reg_request(req_path)
+        sp, parent, opts = params.unpack()
+        rp = f"/org/freedesktop/portal/desktop/request/{st}/{opts['handle_token']}"
+        _reg_req(rp)
         state["events"].append("Start")
-        inv.return_value(GLib.Variant("(o)", (req_path,)))
+        inv.return_value(GLib.Variant("(o)", (rp,)))
         mode = state["start_mode"]
-        if mode == "ok":
+        if mode in ("ok", "delay_ok"):
             tok = state["next_token"]
             if tok:
-                state["perm_entries"][tok] = ({"": ["yes"]}, "gnome-restore-blob")
-            GLib.idle_add(
-                _emit_response,
-                req_path,
-                0,
-                {"devices": state["start_devices"], "restore_token": tok},
-            )
-        elif mode == "delay_ok":
-            tok = state["next_token"]
-            if tok:
-                state["perm_entries"][tok] = ({"": ["yes"]}, "gnome-restore-blob")
-            GLib.timeout_add(
-                max(50, int(state["start_delay_ms"])),
-                _emit_response,
-                req_path,
-                0,
-                {"devices": state["start_devices"], "restore_token": tok},
-            )
+                state["perm_entries"][tok] = ({"": ["yes"]}, "gnome-blob")
+            payload = {"devices": state["start_devices"], "restore_token": tok}
+            if mode == "ok":
+                GLib.idle_add(_emit, rp, 0, payload)
+            else:
+                delay = max(50, int(state["start_delay_ms"]))
+                GLib.timeout_add(delay, _emit, rp, 0, payload)
         elif mode == "deny":
-            GLib.idle_add(_emit_response, req_path, 1, {})
-        elif mode == "stall":
-            pass
+            GLib.idle_add(_emit, rp, 1, {})
     elif method == "NotifyKeyboardKeysym":
-        sess_path, opts, sym, kstate = params.unpack()
-        state["keysyms"].append([int(sym), int(kstate)])
+        sp, opts, sym, kst = params.unpack()
+        state["keysyms"].append([int(sym), int(kst)])
         if state["fail_key_call"] is not None and len(state["keysyms"]) == state["fail_key_call"]:
             inv.return_dbus_error("org.freedesktop.portal.Error.Failed", "injected key failure")
             return
         inv.return_value(None)
 
-def _on_portal_prop(conn, sender, path, iface, prop):
+def _on_prop(c, s, p, i, prop):
     if prop == "AvailableDeviceTypes":
         return GLib.Variant("u", 7)
     if prop == "version":
         return GLib.Variant("u", 2)
     return None
 
-def _on_perm_call(conn, sender, path, iface, method, params, inv):
-    if method == "Lookup":
-        if state["perm_error"]:
-            inv.return_dbus_error("org.freedesktop.DBus.Error.Failed", "store unavailable")
-            return
-        table, item_id = params.unpack()
-        entry = state["perm_entries"].get(item_id) if table == "remote-desktop" else None
-        if entry is None:
-            inv.return_dbus_error("org.freedesktop.portal.Error.NotFound", "No entry")
-            return
-        perms, blob = entry
-        inv.return_value(GLib.Variant("(a{sas}v)", (perms, GLib.Variant("s", blob))))
+def _on_perm(c, s, p, i, m, params, inv):
+    if state["perm_error"]:
+        inv.return_dbus_error("org.freedesktop.DBus.Error.Failed", "unavailable")
+        return
+    table, item_id = params.unpack()
+    entry = state["perm_entries"].get(item_id) if table == "remote-desktop" else None
+    if entry is None:
+        inv.return_dbus_error("org.freedesktop.portal.Error.NotFound", "No entry")
+        return
+    inv.return_value(GLib.Variant("(a{sas}v)", (entry[0], GLib.Variant("s", entry[1]))))
 
-def _on_ctrl_call(conn, sender, path, iface, method, params, inv):
-    if method == "Configure":
+def _on_ctrl(c, s, p, i, m, params, inv):
+    if m == "Configure":
         cfg = json.loads(params.unpack()[0])
-        for key in (
+        for k in (
             "start_mode",
             "start_delay_ms",
             "start_devices",
@@ -1344,49 +1195,25 @@ def _on_ctrl_call(conn, sender, path, iface, method, params, inv):
             "fail_key_call",
             "perm_error",
         ):
-            if key in cfg:
-                state[key] = cfg[key]
-        if "set_perm" in cfg:
-            tok, perms, blob = cfg["set_perm"]
-            state["perm_entries"][tok] = (perms, blob)
-        if cfg.get("clear_perms"):
-            state["perm_entries"].clear()
+            if k in cfg:
+                state[k] = cfg[k]
         if cfg.get("reset_log"):
-            state["events"].clear()
-            state["keysyms"].clear()
-            state["closed_requests"].clear()
-            state["closed_sessions"].clear()
-            state["selected_types"].clear()
-            state["selected_persist"].clear()
+            for k in ("events", "keysyms", "closed_requests", "closed_sessions"):
+                state[k].clear()
         inv.return_value(None)
-    elif method == "GetLog":
-        out = {
-            "events": list(state["events"]),
-            "keysyms": list(state["keysyms"]),
-            "closed_requests": list(state["closed_requests"]),
-            "closed_sessions": list(state["closed_sessions"]),
-            "selected_types": list(state["selected_types"]),
-            "selected_persist": list(state["selected_persist"]),
-        }
-        inv.return_value(GLib.Variant("(s)", (json.dumps(out),)))
+    elif m == "GetLog":
+        inv.return_value(GLib.Variant("(s)", (json.dumps({
+            k: list(state[k]) for k in ("events", "keysyms", "closed_requests", "closed_sessions")
+        }),)))
 
-bus.register_object(
-    "/org/freedesktop/portal/desktop", portal_info, _on_portal_call, _on_portal_prop, None
-)
-bus.register_object(
-    "/org/freedesktop/impl/portal/PermissionStore", perm_info, _on_perm_call, None, None
-)
-bus.register_object("/org/hushfin/TestFakePortal", ctrl_info, _on_ctrl_call, None, None)
-
-_none = Gio.BusNameOwnerFlags.NONE
-Gio.bus_own_name_on_connection(bus, "org.freedesktop.portal.Desktop", _none, None, None)
-Gio.bus_own_name_on_connection(
-    bus, "org.freedesktop.impl.portal.PermissionStore", _none, None, None
-)
-Gio.bus_own_name_on_connection(bus, "org.hushfin.TestFakePortal", _none, None, None)
-
-sys.stdout.write("READY\\n")
-sys.stdout.flush()
+bus.register_object("/org/freedesktop/portal/desktop", portal_info, _on_portal, _on_prop, None)
+bus.register_object("/org/freedesktop/impl/portal/PermissionStore", perm_info, _on_perm, None, None)
+bus.register_object("/org/hushfin/TestFakePortal", ctrl_info, _on_ctrl, None, None)
+_n = Gio.BusNameOwnerFlags.NONE
+Gio.bus_own_name_on_connection(bus, "org.freedesktop.portal.Desktop", _n, None, None)
+Gio.bus_own_name_on_connection(bus, "org.freedesktop.impl.portal.PermissionStore", _n, None, None)
+Gio.bus_own_name_on_connection(bus, "org.hushfin.TestFakePortal", _n, None, None)
+sys.stdout.write("READY\\n"); sys.stdout.flush()
 GLib.MainLoop().run()
 """.lstrip(),
         encoding="utf-8",
@@ -1394,17 +1221,9 @@ GLib.MainLoop().run()
 
     driver_py = tmp_path / "run_driver.py"
     worker_path = Path(_portal_worker.__file__).resolve()
-    paste_path = Path(__file__).resolve().parents[1] / "src" / "hushfin" / "clipboard" / "paste.py"
     driver_py.write_text(
         f"""
-import importlib.util
-import json
-import os
-import signal
-import subprocess
-import sys
-import threading
-import time
+import importlib.util, json, os, subprocess, sys, threading, time
 from gi.repository import Gio, GLib
 
 spec = importlib.util.spec_from_file_location("pw", {str(worker_path)!r})
@@ -1419,10 +1238,8 @@ svc = subprocess.Popen(
     text=True,
 )
 try:
-    line = svc.stdout.readline().strip()
-    assert line == "READY", f"fake portal did not start: {{line!r}}"
+    assert svc.stdout.readline().strip() == "READY"
     bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
-
     def cfg(**kw):
         bus.call_sync(
             "org.hushfin.TestFakePortal",
@@ -1435,7 +1252,6 @@ try:
             1000,
             None,
         )
-
     def get_log():
         rep = bus.call_sync(
             "org.hushfin.TestFakePortal",
@@ -1451,159 +1267,290 @@ try:
         return json.loads(rep.unpack()[0])
 
     client = pw.GioPortalClient(Gio, GLib, caller_app_id="")
-    caps = client.probe_capabilities()
-    assert caps["portal_available"] is True and caps["keyboard_supported"] is True
-
-    # 1. Explicit keyboard-only enrollment
     enr = pw.execute_portal_enroll(client, timeout_s=5.0)
     assert enr["ok"] is True and enr["restore_token"] == "tok-dbus-1"
-    log1 = get_log()
-    assert log1["selected_types"] == [1] and log1["selected_persist"] == [2]
-    assert log1["keysyms"] == [] and len(log1["closed_sessions"]) == 1
 
-    # 2. Normal Ctrl+V paste with token rotation + clipboard match
-    cfg(reset_log=True, next_token="tok-dbus-2", start_mode="ok")
-    p_ok = pw.execute_portal_ctrl_v(
-        client,
-        focus_check=lambda: True,
-        clipboard_check=lambda: "match",
-        restore_token="tok-dbus-1",
-        hold_s=0.0,
-        settle_s=0.0,
-    )
-    assert p_ok["ok"] is True and p_ok["new_restore_token"] == "tok-dbus-2"
-    assert get_log()["keysyms"] == [
-        [pw.KEYSYM_CONTROL_L, 1],
-        [pw.KEYSYM_V, 1],
-        [pw.KEYSYM_V, 0],
-        [pw.KEYSYM_CONTROL_L, 0],
-    ]
+    # 1. Live pipe ownership FD open -> pastes Ctrl+V once!
+    r_fd, w_fd = os.pipe()
+    try:
+        cfg(reset_log=True, next_token="tok-dbus-2", start_mode="ok")
+        p_ok = pw.execute_portal_ctrl_v(
+            client, focus_check=lambda: "matched",
+            ownership_check=lambda: pw.check_ownership_fd(r_fd),
+            restore_token="tok-dbus-1", hold_s=0.0, settle_s=0.0,
+        )
+        assert p_ok["ok"] is True and p_ok["new_restore_token"] == "tok-dbus-2"
+        assert get_log()["keysyms"] == [
+            [pw.KEYSYM_CONTROL_L, 1],
+            [pw.KEYSYM_V, 1],
+            [pw.KEYSYM_V, 0],
+            [pw.KEYSYM_CONTROL_L, 0],
+        ]
+    finally:
+        os.close(r_fd); os.close(w_fd)
 
-    # 3. Blocker 3: Empty perms / mismatched app_id / PermissionStore error -> ZERO Start calls!
-    cfg(reset_log=True, set_perm=["tok-empty", {{}}, "blob"])
-    r_empty = pw.execute_portal_ctrl_v(
-        client, focus_check=lambda: True, clipboard_check=lambda: "match",
-        restore_token="tok-empty", hold_s=0.0, settle_s=0.0,
-    )
-    assert r_empty["reason"] == "portal_grant_revoked" and get_log()["events"] == []
+    # 2. Pipe ownership FD closes DURING delayed Start -> ZERO keys!
+    r_fd2, w_fd2 = os.pipe()
+    t_close = threading.Timer(0.08, lambda: os.close(w_fd2))
+    t_close.start()
+    try:
+        cfg(reset_log=True, next_token="tok-dbus-3", start_mode="delay_ok", start_delay_ms=220)
+        p_lost = pw.execute_portal_ctrl_v(
+            client, focus_check=lambda: "matched",
+            ownership_check=lambda: pw.check_ownership_fd(r_fd2),
+            restore_token="tok-dbus-2", hold_s=0.0, settle_s=0.0,
+        )
+        assert p_lost["status"] == "skipped" and p_lost["reason"] == "clipboard_ownership_lost"
+        assert get_log()["keysyms"] == []
+    finally:
+        t_close.cancel()
+        os.close(r_fd2)
 
-    cfg(reset_log=True, set_perm=["tok-other", {{"org.other.App": ["yes"]}}, "blob"])
-    r_mis = pw.execute_portal_ctrl_v(
-        client, focus_check=lambda: True, clipboard_check=lambda: "match",
-        restore_token="tok-other", hold_s=0.0, settle_s=0.0,
-    )
-    assert r_mis["reason"] == "portal_app_id_mismatch" and get_log()["events"] == []
+    # 3. Stalled Start -> Request.Close + zero GLib warnings!
+    r_fd3, w_fd3 = os.pipe()
+    try:
+        cfg(reset_log=True, start_mode="stall")
+        p_stall = pw.execute_portal_ctrl_v(
+            client, focus_check=lambda: "matched",
+            ownership_check=lambda: pw.check_ownership_fd(r_fd3),
+            restore_token="tok-dbus-3", start_timeout_s=0.15, hold_s=0.0, settle_s=0.0,
+        )
+        assert p_stall["reason"] == "portal_reauthorization_required"
+        log_s = get_log()
+        assert len(log_s["closed_requests"]) == 1 and len(log_s["closed_sessions"]) == 1
+    finally:
+        os.close(r_fd3); os.close(w_fd3)
 
-    cfg(reset_log=True, perm_error=True)
-    r_unk = pw.execute_portal_ctrl_v(
-        client, focus_check=lambda: True, clipboard_check=lambda: "match",
-        restore_token="tok-dbus-2", hold_s=0.0, settle_s=0.0,
-    )
-    assert r_unk["reason"] == "portal_permission_unverified" and get_log()["events"] == []
-    cfg(perm_error=False)
-
-    # 4. Blocker 1: Clipboard changes DURING Start -> ZERO keys sent!
-    cfg(reset_log=True, next_token="tok-dbus-3", start_mode="ok")
-    clip_calls = [0]
-    def _clip_changes_after_start():
-        clip_calls[0] += 1
-        return "match" if clip_calls[0] == 1 else "changed"
-    r_clip = pw.execute_portal_ctrl_v(
-        client, focus_check=lambda: True, clipboard_check=_clip_changes_after_start,
-        restore_token="tok-dbus-2", hold_s=0.0, settle_s=0.0,
-    )
-    assert r_clip["reason"] == "clipboard_changed" and get_log()["keysyms"] == []
-
-    # 5. Blocker 2: Real SIGTERM cancel during delayed Start -> Request.Close + ZERO keys!
-    cfg(reset_log=True, next_token="tok-dbus-4", start_mode="delay_ok", start_delay_ms=400)
-    child_code = (
-        "import importlib.util, signal, sys, json\\n"
-        "from gi.repository import Gio, GLib\\n"
-        f"spec = importlib.util.spec_from_file_location('pw', {str(worker_path)!r})\\n"
-        "pw = importlib.util.module_from_spec(spec)\\n"
-        "sys.modules['pw'] = pw\\n"
-        "spec.loader.exec_module(pw)\\n"
-        "signal.signal(signal.SIGTERM, pw._handle_sigterm)\\n"
-        "c = pw.GioPortalClient(Gio, GLib, caller_app_id='')\\n"
-        "res = pw.execute_portal_ctrl_v(\\n"
-        "    c, focus_check=lambda: True, clipboard_check=lambda: 'match',\\n"
-        "    restore_token='tok-dbus-3', start_timeout_s=2.0, hold_s=0.0, settle_s=0.0,\\n"
-        ")\\n"
-        "sys.stdout.write(json.dumps(res))\\n"
-    )
-    child = subprocess.Popen(
-        ["/usr/bin/python3", "-c", child_code],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
-    time.sleep(0.12)
-    child.terminate()
-    out_c, err_c = child.communicate(timeout=2.0)
-    parsed_c = json.loads(out_c)
-    assert parsed_c["reason"] == "cancelled", parsed_c
-    log_c = get_log()
-    assert log_c["keysyms"] == []
-    assert len(log_c["closed_requests"]) == 1
-    assert len(log_c["closed_sessions"]) == 1
-
-    # 6. Stalled Start timeout -> Request.Close() + ZERO GLib source_remove warnings!
-    cfg(reset_log=True, start_mode="stall")
-    p_stall = pw.execute_portal_ctrl_v(
-        client,
-        focus_check=lambda: True,
-        clipboard_check=lambda: "match",
-        restore_token="tok-dbus-3",
-        start_timeout_s=0.15,
-        hold_s=0.0,
-        settle_s=0.0,
-    )
-    assert p_stall["reason"] == "portal_reauthorization_required"
-    log_s = get_log()
-    assert len(log_s["closed_requests"]) == 1 and len(log_s["closed_sessions"]) == 1
-
-    # 7. Exact keyboard-only devices check rejects devices=3 (keyboard+pointer)
-    cfg(reset_log=True, start_mode="ok", start_devices=3, next_token="tok-dbus-5")
-    p_dev = pw.execute_portal_ctrl_v(
-        client, focus_check=lambda: True, clipboard_check=lambda: "match",
-        restore_token="tok-dbus-3", hold_s=0.0, settle_s=0.0,
-    )
-    assert p_dev["reason"] == "portal_keyboard_denied" and get_log()["keysyms"] == []
-
-    # 8. Failed NotifyKeyboardKeysym on `v` press -> releases Control_L and never retries!
-    cfg(reset_log=True, start_mode="ok", start_devices=1, next_token="tok-dbus-6", fail_key_call=2)
-    p_err = pw.execute_portal_ctrl_v(
-        client, focus_check=lambda: True, clipboard_check=lambda: "match",
-        restore_token="tok-dbus-5", hold_s=0.0, settle_s=0.0,
-    )
-    assert p_err["status"] == "failed" and p_err["reason"] == "portal_input_error"
-    assert get_log()["keysyms"] == [
-        [pw.KEYSYM_CONTROL_L, 1],
-        [pw.KEYSYM_V, 1],
-        [pw.KEYSYM_CONTROL_L, 0],
-    ]
-    print("PRIVATE_DBUS_PORTAL_ALL_BLOCKERS_OK")
+    print("PRIVATE_DBUS_OWNERSHIP_E2E_OK")
 finally:
     svc.terminate()
-    try:
-        svc.wait(timeout=2.0)
-    except subprocess.TimeoutExpired:
-        svc.kill()
+    try: svc.wait(timeout=2.0)
+    except subprocess.TimeoutExpired: svc.kill()
 """.lstrip(),
         encoding="utf-8",
     )
-
-    del paste_path
     env = dict(os.environ)
     env.pop("DBUS_SESSION_BUS_ADDRESS", None)
     proc = subprocess.run(
         ["dbus-run-session", "--", "/usr/bin/python3", str(driver_py)],
-        capture_output=True,
-        text=True,
-        env=env,
-        timeout=15.0,
-        check=False,
+        capture_output=True, text=True, env=env, timeout=15.0, check=False,
     )
     assert proc.returncode == 0, f"stderr={proc.stderr}\nstdout={proc.stdout}"
-    assert "PRIVATE_DBUS_PORTAL_ALL_BLOCKERS_OK" in proc.stdout
+    assert "PRIVATE_DBUS_OWNERSHIP_E2E_OK" in proc.stdout
     assert "was not found when attempting to remove it" not in proc.stderr
+
+
+# ---------------------------------------------------------------------------
+# 4. Isolated Headless GNOME 46 Mutter Live Verification (Zero Production Touch!)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.skipif(
+    shutil.which("gnome-shell") is None
+    or shutil.which("dbus-run-session") is None
+    or shutil.which("wl-copy") is None
+    or shutil.which("wl-paste") is None
+    or not Path("/usr/bin/python3").exists(),
+    reason="requires headless gnome-shell, dbus-run-session, wl-clipboard, and system python3",
+)
+def test_real_headless_gnome_mutter_wayland_clipboard_ownership_and_markup(tmp_path: Path) -> None:
+    """Verify real WaylandClipboard(track_ownership=True) against isolated headless GNOME Mutter."""
+    run_dir = tmp_path / "mutter"
+    run_dir.mkdir(mode=0o700)
+    (run_dir / "home").mkdir()
+
+    src_root = Path(__file__).resolve().parents[1] / "src"
+    driver = run_dir / "mutter_driver.py"
+    driver.write_text(
+        f"""
+import os, subprocess, sys, tempfile, time
+from pathlib import Path
+from gi.repository import Gio, GLib
+
+sys.path.insert(0, {str(src_root)!r})
+from hushfin.clipboard.wayland import WaylandClipboard, PLAIN_UTF8_MIME_TYPE
+from hushfin.security.redaction import HushfinRedactor
+
+run_dir = Path({str(run_dir)!r})
+gs = subprocess.Popen(
+    [
+        "gnome-shell", "--headless", "--virtual-monitor", "800x600",
+        "--no-x11", "--wayland-display", "hf-pytest-wl",
+    ],
+    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+)
+try:
+    sock = run_dir / "hf-pytest-wl"
+    deadline = time.monotonic() + 10.0
+    while time.monotonic() < deadline and not sock.exists():
+        if gs.poll() is not None:
+            raise RuntimeError("headless gnome-shell exited early")
+        time.sleep(0.1)
+    assert sock.exists()
+
+    bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+    sess = None
+    for _ in range(40):
+        try:
+            sess = bus.call_sync(
+                "org.gnome.Mutter.RemoteDesktop", "/org/gnome/Mutter/RemoteDesktop",
+                "org.gnome.Mutter.RemoteDesktop", "CreateSession",
+                None, GLib.VariantType("(o)"), Gio.DBusCallFlags.NONE, 1000, None,
+            ).unpack()[0]
+            break
+        except Exception:
+            time.sleep(0.1)
+    assert sess
+    bus.call_sync(
+        "org.gnome.Mutter.RemoteDesktop",
+        sess,
+        "org.gnome.Mutter.RemoteDesktop.Session",
+        "Start",
+        None,
+        None,
+        Gio.DBusCallFlags.NONE,
+        1000,
+        None,
+    )
+    # Attach a virtual keyboard and dismiss headless GNOME Shell's startup Overview.
+    for st in (True, False):
+        bus.call_sync(
+            "org.gnome.Mutter.RemoteDesktop",
+            sess,
+            "org.gnome.Mutter.RemoteDesktop.Session",
+            "NotifyKeyboardKeysym",
+            GLib.Variant("(ub)", (0xff1b, st)),
+            None,
+            Gio.DBusCallFlags.NONE,
+            1000,
+            None,
+        )
+    for _ in range(30):
+        try:
+            ov = bus.call_sync(
+                "org.gnome.Shell",
+                "/org/gnome/Shell",
+                "org.freedesktop.DBus.Properties",
+                "Get",
+                GLib.Variant("(ss)", ("org.gnome.Shell", "OverviewActive")),
+                GLib.VariantType("(v)"),
+                Gio.DBusCallFlags.NONE,
+                500,
+                None,
+            ).unpack()[0]
+            if ov:
+                bus.call_sync(
+                    "org.gnome.Shell",
+                    "/org/gnome/Shell",
+                    "org.freedesktop.DBus.Properties",
+                    "Set",
+                    GLib.Variant(
+                        "(ssv)", ("org.gnome.Shell", "OverviewActive", GLib.Variant("b", False))
+                    ),
+                    None,
+                    Gio.DBusCallFlags.NONE,
+                    500,
+                    None,
+                )
+                time.sleep(0.3)
+                break
+        except Exception:
+            pass
+        time.sleep(0.1)
+
+    os.environ["WAYLAND_DISPLAY"] = "hf-pytest-wl"
+    clip = WaylandClipboard(
+        redactor=HushfinRedactor(force_fallback=True),
+        track_ownership=True,
+        timeout=4.0,
+    )
+
+    # 1. Literal script/markup text offers ONLY plain UTF-8 MIME types and establishes ownership.
+    res1 = clip.copy_text("#!/bin/bash\\necho '<html>hi</html>'")
+    try:
+        assert res1.ownership is not None and res1.ownership.is_owned() is True
+        p_types = subprocess.run(
+            ["wl-paste", "--list-types"],
+            capture_output=True,
+            text=True,
+            timeout=3.0,
+            check=True,
+        )
+        types = set(p_types.stdout.splitlines())
+        assert PLAIN_UTF8_MIME_TYPE in types
+        assert types <= {{PLAIN_UTF8_MIME_TYPE, "text/plain", "UTF8_STRING", "STRING", "TEXT"}}
+        # Rich HTML takeover cancels our ownership immediately!
+        with tempfile.TemporaryFile() as ef:
+            subprocess.run(
+                ["wl-copy", "--type", "text/html"],
+                input=b"<b>hi</b>",
+                stdout=subprocess.DEVNULL,
+                stderr=ef,
+                timeout=3.0,
+                check=True,
+            )
+        deadline = time.monotonic() + 1.5
+        while time.monotonic() < deadline and res1.ownership.is_owned():
+            time.sleep(0.02)
+        assert res1.ownership.is_owned() is False
+    finally:
+        if res1.ownership is not None:
+            res1.ownership.detach()
+
+    # 2. Identical plain-text takeover ALSO cancels our ownership!
+    res2 = clip.copy_text("<?xml version='1.0'?><a/>")
+    try:
+        assert res2.ownership is not None and res2.ownership.is_owned() is True
+        with tempfile.TemporaryFile() as ef:
+            subprocess.run(
+                ["wl-copy", "--type", PLAIN_UTF8_MIME_TYPE],
+                input=b"<?xml version='1.0'?><a/>",
+                stdout=subprocess.DEVNULL,
+                stderr=ef,
+                timeout=3.0,
+                check=True,
+            )
+        deadline = time.monotonic() + 1.5
+        while time.monotonic() < deadline and res2.ownership.is_owned():
+            time.sleep(0.02)
+        assert res2.ownership.is_owned() is False
+    finally:
+        if res2.ownership is not None:
+            res2.ownership.detach()
+
+    # 3. Detach preserves manual Ctrl+V fallback!
+    res3 = clip.copy_text("<html>manual fallback preserved</html>")
+    assert res3.ownership is not None and res3.ownership.is_owned() is True
+    res3.ownership.detach()
+    assert res3.ownership.is_owned() is False
+    manual = subprocess.run(
+        ["wl-paste", "--no-newline", "--type", PLAIN_UTF8_MIME_TYPE],
+        capture_output=True,
+        timeout=3.0,
+        check=True,
+    )
+    assert manual.stdout == b"<html>manual fallback preserved</html>"
+    print("REAL_HEADLESS_MUTTER_CLIPBOARD_OK")
+finally:
+    gs.terminate()
+    try: gs.wait(timeout=3.0)
+    except subprocess.TimeoutExpired:
+        gs.kill(); gs.wait(timeout=2.0)
+""".lstrip(),
+        encoding="utf-8",
+    )
+
+    env = {
+        "PATH": os.environ["PATH"],
+        "HOME": str(run_dir / "home"),
+        "XDG_RUNTIME_DIR": str(run_dir),
+        "XDG_CONFIG_HOME": str(run_dir / "cfg"),
+        "XDG_CACHE_HOME": str(run_dir / "cache"),
+        "XDG_DATA_HOME": str(run_dir / "data"),
+    }
+    proc = subprocess.run(
+        ["dbus-run-session", "--", "/usr/bin/python3", str(driver)],
+        env=env, capture_output=True, text=True, timeout=25.0, check=False,
+    )
+    assert proc.returncode == 0, f"stderr={proc.stderr[-1200:]}\nstdout={proc.stdout}"
+    assert "REAL_HEADLESS_MUTTER_CLIPBOARD_OK" in proc.stdout

@@ -25,6 +25,7 @@ from hushfin.clipboard.paste import (
     _default_worker_runner,
     run_cancellable_worker,
 )
+from hushfin.clipboard.wayland import ClipboardOwnershipHandle
 from hushfin.config import default_portal_paste_token_path
 from hushfin.interfaces import Redactor
 from hushfin.security.redaction import HushfinRedactor
@@ -335,6 +336,7 @@ class RemoteDesktopPortalBackend:
         *,
         timeout_s: float,
         cancel_event: threading.Event | None = None,
+        pass_fds: tuple[int, ...] = (),
         secrets_to_scrub: tuple[str | None, ...] = (),
     ) -> tuple[dict[str, Any] | None, str | None, str | None]:
         if cancel_event is not None and cancel_event.is_set():
@@ -361,6 +363,7 @@ class RemoteDesktopPortalBackend:
                     encoded,
                     timeout_s,
                     cancel_event=cancel_event,
+                    pass_fds=pass_fds,
                 )
         except WorkerCancelledError as exc:
             # Preserve any rotated token if the worker flushed clean JSON during orderly SIGTERM.
@@ -520,8 +523,7 @@ class RemoteDesktopPortalBackend:
         self,
         target: PinnedPasteTarget,
         *,
-        clipboard_sha256: str,
-        clipboard_byte_len: int,
+        ownership: ClipboardOwnershipHandle | None = None,
         cancel_event: threading.Event | None = None,
     ) -> PasteResult:
         """Send Ctrl+V once into a confirmed pinned Orca Chat composer via pre-enrolled portal."""
@@ -546,10 +548,31 @@ class RemoteDesktopPortalBackend:
                 target_kind=target.target_kind,
             )
 
-        if not clipboard_sha256 or clipboard_byte_len <= 0:
+        if ownership is None:
             return PasteResult(
                 status="skipped",
-                reason="clipboard_unverified",
+                reason="clipboard_ownership_unverified",
+                backend="wayland_remote_desktop_portal",
+                target_app=snap.app_name,
+                target_role=snap.role,
+                target_kind=target.target_kind,
+            )
+
+        if not ownership.is_owned():
+            return PasteResult(
+                status="skipped",
+                reason="clipboard_ownership_lost",
+                backend="wayland_remote_desktop_portal",
+                target_app=snap.app_name,
+                target_role=snap.role,
+                target_kind=target.target_kind,
+            )
+
+        ownership_fd = ownership.ownership_fd()
+        if ownership_fd is None and self._custom_runner is None:
+            return PasteResult(
+                status="skipped",
+                reason="clipboard_ownership_unverified",
                 backend="wayland_remote_desktop_portal",
                 target_app=snap.app_name,
                 target_role=snap.role,
@@ -581,18 +604,19 @@ class RemoteDesktopPortalBackend:
                 target_kind=target.target_kind,
             )
 
+        pass_fds: tuple[int, ...] = (ownership_fd,) if ownership_fd is not None else ()
         data, err_reason, err_detail = self._run_worker(
             {
                 "action": "paste_ctrl_v",
                 "pinned": snap.to_pin_dict(),
                 "restore_token": saved_token,
-                "clipboard_sha256": clipboard_sha256,
-                "clipboard_byte_len": clipboard_byte_len,
+                "ownership_fd": ownership_fd if ownership_fd is not None else -1,
                 "start_timeout_s": self._start_timeout_s,
             },
             timeout_s=max(self._paste_timeout_s, self._start_timeout_s + 1.5),
             cancel_event=cancel_event,
-            secrets_to_scrub=(saved_token, clipboard_sha256),
+            pass_fds=pass_fds,
+            secrets_to_scrub=(saved_token,),
         )
 
         # Rotate token even if cancelled after Start already rotated it in PermissionStore.
@@ -642,7 +666,7 @@ class RemoteDesktopPortalBackend:
             else "failed"
         )
         raw_detail = str(data.get("detail", ""))
-        safe_detail = self._safe_detail(raw_detail, saved_token, rotated_token, clipboard_sha256)
+        safe_detail = self._safe_detail(raw_detail, saved_token, rotated_token)
         return PasteResult(
             status=status,
             reason=str(data.get("reason", "portal_error")),

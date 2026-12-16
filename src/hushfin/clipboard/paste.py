@@ -11,7 +11,6 @@ Design invariants:
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import shutil
@@ -24,6 +23,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, Protocol, runtime_checkable
 
+from hushfin.clipboard.wayland import ClipboardOwnershipHandle
 from hushfin.interfaces import Redactor
 from hushfin.security.redaction import HushfinRedactor
 
@@ -463,6 +463,7 @@ class DictationPaster(Protocol):
         target: PinnedPasteTarget,
         text: str,
         *,
+        clipboard_ownership: ClipboardOwnershipHandle | None = None,
         cancel_event: threading.Event | None = None,
     ) -> PasteResult:
         """Re-verify the pinned target and insert `text` exactly once if valid."""
@@ -477,11 +478,10 @@ class PortalCtrlVBackend(Protocol):
         self,
         target: PinnedPasteTarget,
         *,
-        clipboard_sha256: str,
-        clipboard_byte_len: int,
+        ownership: ClipboardOwnershipHandle | None = None,
         cancel_event: threading.Event | None = None,
     ) -> PasteResult:
-        """Re-verify pinned Orca chat focus + clipboard digest and send Ctrl+V once."""
+        """Re-verify pinned Orca chat focus + active selection ownership and send Ctrl+V once."""
         ...
 
 
@@ -513,6 +513,7 @@ def run_cancellable_worker(
     timeout: float,
     *,
     cancel_event: threading.Event | None = None,
+    pass_fds: tuple[int, ...] = (),
     grace_s: float = 0.35,
 ) -> subprocess.CompletedProcess[bytes]:
     """Run a helper subprocess with polling cancellation (SIGTERM -> orderly cleanup -> SIGKILL)."""
@@ -524,6 +525,7 @@ def run_cancellable_worker(
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
+        pass_fds=pass_fds,
     )
 
     out_chunks: list[bytes] = []
@@ -853,6 +855,7 @@ class AtspiDictationPaster:
         target: PinnedPasteTarget,
         text: str,
         *,
+        clipboard_ownership: ClipboardOwnershipHandle | None = None,
         cancel_event: threading.Event | None = None,
     ) -> PasteResult:
         """Re-verify the pinned target and insert `text` once via AT-SPI EditableText or portal."""
@@ -887,8 +890,8 @@ class AtspiDictationPaster:
         # If the pinned target does not expose AT-SPI EditableText (e.g. Chromium/Electron
         # contenteditable ProseMirror on Wayland):
         # 1. For a confirmed Orca Chat composer when the opt-in pre-enrolled RemoteDesktop
-        #    keyboard portal backend is enabled, pass only the SHA-256 clipboard digest + byte
-        #    length (never transcript text) to verify clipboard integrity right before Ctrl+V.
+        #    keyboard portal backend is enabled, pass ONLY this turn's non-focus-stealing
+        #    clipboard ownership handle (never transcript text, never `wl-paste`).
         # 2. Otherwise, run a text-free AT-SPI focus re-check to distinguish `focus_changed`
         #    from `backend_unavailable_editable_text_unsupported`, leaving text in clipboard.
         if not snap.has_editable_text_iface:
@@ -896,11 +899,9 @@ class AtspiDictationPaster:
                 self._portal_backend is not None
                 and target.target_kind == "orca_chat_composer"
             ):
-                text_bytes = text.encode("utf-8")
                 return self._portal_backend.paste_ctrl_v(
                     target,
-                    clipboard_sha256=hashlib.sha256(text_bytes).hexdigest(),
-                    clipboard_byte_len=len(text_bytes),
+                    ownership=clipboard_ownership,
                     cancel_event=cancel_event,
                 )
             verify_data, err_reason, err_detail = self._run_worker(
@@ -1024,9 +1025,10 @@ class DryRunDictationPaster:
         target: PinnedPasteTarget,
         text: str,
         *,
+        clipboard_ownership: ClipboardOwnershipHandle | None = None,
         cancel_event: threading.Event | None = None,
     ) -> PasteResult:
-        del text, cancel_event
+        del text, clipboard_ownership, cancel_event
         return PasteResult(
             status="skipped",
             reason="dry_run",

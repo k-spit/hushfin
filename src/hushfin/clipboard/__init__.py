@@ -25,9 +25,11 @@ from hushfin.clipboard.portal import (
     RemoteDesktopPortalBackend,
 )
 from hushfin.clipboard.wayland import (
+    PLAIN_UTF8_MIME_TYPE,
     ClipboardAdapter,
     ClipboardCopyResult,
     ClipboardError,
+    ClipboardOwnershipHandle,
     DryRunClipboard,
     WaylandClipboard,
     is_notify_send_available,
@@ -39,9 +41,11 @@ __all__ = [
     "ClipboardAdapter",
     "ClipboardCopyResult",
     "ClipboardError",
+    "ClipboardOwnershipHandle",
     "DictationPaster",
     "DryRunClipboard",
     "DryRunDictationPaster",
+    "PLAIN_UTF8_MIME_TYPE",
     "PasteResult",
     "PasteStatus",
     "PinResult",

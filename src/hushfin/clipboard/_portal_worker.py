@@ -6,13 +6,15 @@ Invoked as a short-lived subprocess (preferring system Python with `gi.repositor
 Strict safety invariants:
 - Requests ONLY `types = 1` (KEYBOARD) — never pointer, touchscreen, or ScreenCast — and
   verifies granted `devices == 1`.
-- Never receives or emits dictated transcript text; clipboard verification compares only a
-  bounded SHA-256 digest of live `wl-paste --no-newline` bytes without logging clipboard content
-  or digest and without overwriting user clipboard changes.
-- Never echoes `restore_token` in error strings or logs.
+- Never reads clipboard contents, never spawns `wl-paste`, and never receives or logs transcript
+  text. Live selection ownership is verified strictly via a non-focus-stealing inherited pipe FD
+  held open exclusively by `_wl_copy_owner.py` while this turn's `wl-copy` selection-serving
+  daemon remains alive (Mutter cancels it on any plain, same-text, rich HTML, image, clear, or
+  clipboard-manager takeover).
 - Validates caller `app_id` against non-empty applicable `PermissionStore` data and fails closed
   for absent, unknown, mismatched, or revoked entries without starting an interactive portal call.
-- Cancellation-aware across all waits and right at the output boundary; orderly `Request.Close`,
+- Runs final non-focus-stealing ownership and AT-SPI focus gates immediately before emitting
+  `Ctrl+V` ONCE; cancellation-aware across all waits and output boundary; orderly `Request.Close`,
   modifier release (`v`, `Control_L`), and `Session.Close` in `finally:`; never retries uncertain
   input delivery and never sends `Enter`/submit.
 """
@@ -21,16 +23,13 @@ from __future__ import annotations
 
 import configparser
 import ctypes
-import hashlib
-import hmac
 import importlib
 import importlib.util
 import json
 import os
 import re
-import shutil
+import select
 import signal
-import subprocess
 import sys
 import time
 import uuid
@@ -60,6 +59,8 @@ KEY_STATE_PRESSED = 1
 
 _DEFAULT_NONINTERACTIVE_START_TIMEOUT_S = 1.2
 _DEFAULT_ENROLL_TIMEOUT_S = 60.0
+_POST_COPY_FOCUS_SETTLE_S = 0.25
+_POST_COPY_FOCUS_POLL_S = 0.025
 _KEY_CHORD_HOLD_S = 0.015
 _POST_KEY_SETTLE_S = 0.04
 
@@ -74,11 +75,17 @@ _NON_GRANT_PERM_VALUES: frozenset[str] = frozenset({"", "no", "deny", "ask"})
 
 _CANCELLED = False
 _ACTIVE_LOOPS: list[tuple[Any, Any]] = []
+_LOADED_ATSPI_WORKER: Any = None
 
 
 def _handle_sigterm(_signum: int, _frame: Any) -> None:
     global _CANCELLED
     _CANCELLED = True
+    if _LOADED_ATSPI_WORKER is not None:
+        try:
+            _LOADED_ATSPI_WORKER._CANCELLED = True
+        except Exception:
+            pass
     for glib, loop in list(_ACTIVE_LOOPS):
         try:
             glib.idle_add(loop.quit)
@@ -91,13 +98,17 @@ def _is_cancelled() -> bool:
 
 
 def _load_sibling_atspi_worker() -> Any:
+    global _LOADED_ATSPI_WORKER
     sibling = Path(__file__).with_name("_atspi_worker.py")
     spec = importlib.util.spec_from_file_location("_hushfin_atspi_worker", sibling)
     if spec is None or spec.loader is None:
         raise RuntimeError(f"Unable to load sibling AT-SPI worker at {sibling}")
-    module = importlib.util.module_from_spec(spec)
+    module: Any = importlib.util.module_from_spec(spec)
     sys.modules["_hushfin_atspi_worker"] = module
     spec.loader.exec_module(module)
+    _LOADED_ATSPI_WORKER = module
+    if _CANCELLED:
+        module._CANCELLED = True
     return module
 
 
@@ -173,13 +184,7 @@ def validate_permission_store_lookup(
     *,
     caller_app_id: str,
 ) -> str:
-    """Validate `(permissions, data)` from `PermissionStore.Lookup('remote-desktop', token)`.
-
-    Returns:
-    - `"valid"` only when `caller_app_id` has a non-empty applicable grant AND `data` is non-empty.
-    - `"mismatched_app_id"` when non-empty permissions exist only for another `app_id`.
-    - `"revoked"` when permissions or data are empty, denied, or malformed.
-    """
+    """Validate `(permissions, data)` from `PermissionStore.Lookup('remote-desktop', token)`."""
     if not isinstance(permissions, Mapping) or len(permissions) == 0:
         return "revoked"
     if data is None:
@@ -201,102 +206,21 @@ def validate_permission_store_lookup(
     return "valid"
 
 
-def verify_wayland_clipboard_digest(
-    expected_sha256: str,
-    expected_byte_len: int,
-    *,
-    wl_paste_binary: str | None = None,
-    which_fn: Callable[[str], str | None] = shutil.which,
-    is_cancelled: Callable[[], bool] | None = None,
-    timeout_s: float = 0.5,
-) -> str:
-    """Verify live Wayland clipboard equals the exact redacted dictation without logging content.
+def check_ownership_fd(fd: int | None) -> str:
+    """Non-focus-stealing live ownership check via inherited `_wl_copy_owner` pipe FD.
 
-    Returns `"match"`, `"changed"`, `"unavailable"`, or `"cancelled"`.
-    Streams at most `expected_byte_len + 1` bytes so a large user copy never consumes memory.
+    Returns:
+    - `"owned"` when the pipe write-end is still held open by the live selection monitor.
+    - `"lost"` when EOF is observed (selection was cancelled/replaced in Mutter).
+    - `"unverified"` when no valid FD was provided.
     """
-    if is_cancelled is not None and is_cancelled():
-        return "cancelled"
-    if not expected_sha256 or expected_byte_len < 0:
-        return "unavailable"
-    wl_paste = wl_paste_binary or which_fn("wl-paste")
-    if not wl_paste:
-        return "unavailable"
-
-    proc: subprocess.Popen[bytes] | None = None
+    if fd is None or fd < 0:
+        return "unverified"
     try:
-        proc = subprocess.Popen(
-            [wl_paste, "--no-newline"],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-        )
-        assert proc.stdout is not None
-        hasher = hashlib.sha256()
-        total = 0
-        limit = expected_byte_len + 1
-        deadline = time.monotonic() + max(0.1, float(timeout_s))
-        os.set_blocking(proc.stdout.fileno(), False)
-
-        while True:
-            if is_cancelled is not None and is_cancelled():
-                return "cancelled"
-            if time.monotonic() >= deadline:
-                return "unavailable"
-            try:
-                chunk = proc.stdout.read(min(8192, max(1, limit - total)))
-            except BlockingIOError:
-                chunk = None
-            if chunk is None:
-                if proc.poll() is not None:
-                    # Drain any remaining buffered bytes after exit.
-                    try:
-                        tail = proc.stdout.read(max(1, limit - total))
-                    except BlockingIOError:
-                        tail = b""
-                    if tail:
-                        total += len(tail)
-                        if total > expected_byte_len:
-                            return "changed"
-                        hasher.update(tail)
-                    break
-                time.sleep(0.005)
-                continue
-            if not chunk:
-                break
-            total += len(chunk)
-            if total > expected_byte_len:
-                return "changed"
-            hasher.update(chunk)
-
-        remaining = max(0.05, deadline - time.monotonic())
-        rc = proc.wait(timeout=remaining)
-        if rc != 0:
-            # Non-zero exit can mean empty clipboard or non-text MIME offer (e.g. image copied).
-            return "changed" if expected_byte_len > 0 else "unavailable"
-        if total != expected_byte_len:
-            return "changed"
-        actual_sha256 = hasher.hexdigest()
-        return "match" if hmac.compare_digest(actual_sha256, expected_sha256) else "changed"
-    except (OSError, subprocess.SubprocessError):
-        return "unavailable"
-    finally:
-        if proc is not None:
-            if proc.poll() is None:
-                try:
-                    proc.terminate()
-                    proc.wait(timeout=0.15)
-                except (OSError, subprocess.SubprocessError):
-                    try:
-                        proc.kill()
-                        proc.wait(timeout=0.15)
-                    except (OSError, subprocess.SubprocessError):
-                        pass
-            if proc.stdout is not None:
-                try:
-                    proc.stdout.close()
-                except OSError:
-                    pass
+        readable, _, _ = select.select([fd], [], [], 0.0)
+    except (OSError, ValueError):
+        return "unverified"
+    return "lost" if readable else "owned"
 
 
 @dataclass(frozen=True, slots=True)
@@ -730,18 +654,33 @@ def execute_portal_enroll(
             portal.close_session(session_handle)
 
 
+def _ownership_failure_reason(state: str) -> str:
+    if state == "lost":
+        return "clipboard_ownership_lost"
+    return "clipboard_ownership_unverified"
+
+
+def _normalize_focus_result(raw: Any) -> str:
+    if raw is True or raw == "matched":
+        return "matched"
+    if isinstance(raw, str) and raw:
+        return raw
+    return "focus_changed"
+
+
 def execute_portal_ctrl_v(
     portal: Any,
     *,
-    focus_check: Callable[[], bool],
-    clipboard_check: Callable[[], str],
+    focus_check: Callable[[], bool | str],
+    ownership_check: Callable[[], str],
     restore_token: str,
     is_cancelled: Callable[[], bool] = _is_cancelled,
     start_timeout_s: float = _DEFAULT_NONINTERACTIVE_START_TIMEOUT_S,
+    post_copy_focus_settle_s: float = _POST_COPY_FOCUS_SETTLE_S,
     hold_s: float = _KEY_CHORD_HOLD_S,
     settle_s: float = _POST_KEY_SETTLE_S,
 ) -> dict[str, Any]:
-    """Revalidate focus, clipboard & PermissionStore; send Ctrl+V once with strict cleanup."""
+    """Verify selection ownership, AT-SPI focus & PermissionStore; send Ctrl+V once cleanly."""
     if is_cancelled():
         return {
             "ok": False,
@@ -757,29 +696,57 @@ def execute_portal_ctrl_v(
             "backend": "wayland_remote_desktop_portal",
         }
 
-    # 1. Re-verify exact pinned Orca chat focus AND clipboard binding BEFORE touching the portal.
-    if not focus_check():
+    # 1. Non-focus-stealing live ownership check BEFORE touching the portal.
+    own_before = ownership_check()
+    if own_before != "owned":
         return {
             "ok": False,
             "status": "skipped",
-            "reason": "focus_changed",
+            "reason": _ownership_failure_reason(own_before),
             "backend": "wayland_remote_desktop_portal",
         }
-    clip_before = clipboard_check()
-    if clip_before != "match":
-        clip_reason = (
+
+    # 2. Verify AT-SPI focus settled cleanly back onto the pinned Orca composer after `wl-copy`.
+    # Only allow a brief bounded retry if Mutter is transiently reporting `target_unavailable`
+    # right after `wl-copy`'s selection surface unmapped; fail closed immediately on any other
+    # active window or ambiguity.
+    focus_state = _normalize_focus_result(focus_check())
+    if focus_state == "target_unavailable" and post_copy_focus_settle_s > 0:
+        settle_deadline = time.monotonic() + float(post_copy_focus_settle_s)
+        while focus_state == "target_unavailable" and time.monotonic() < settle_deadline:
+            if is_cancelled():
+                return {
+                    "ok": False,
+                    "status": "skipped",
+                    "reason": "cancelled",
+                    "backend": "wayland_remote_desktop_portal",
+                }
+            own_poll = ownership_check()
+            if own_poll != "owned":
+                return {
+                    "ok": False,
+                    "status": "skipped",
+                    "reason": _ownership_failure_reason(own_poll),
+                    "backend": "wayland_remote_desktop_portal",
+                }
+            time.sleep(min(_POST_COPY_FOCUS_POLL_S, max(0.0, settle_deadline - time.monotonic())))
+            focus_state = _normalize_focus_result(focus_check())
+
+    if focus_state != "matched":
+        reason_out = (
             "cancelled"
-            if clip_before == "cancelled"
-            else "clipboard_changed"
-            if clip_before == "changed"
-            else "clipboard_unverified"
+            if focus_state == "cancelled"
+            else "ambiguous_active_window"
+            if focus_state == "ambiguous_active_window"
+            else "focus_changed"
         )
         return {
             "ok": False,
             "status": "skipped",
-            "reason": clip_reason,
+            "reason": reason_out,
             "backend": "wayland_remote_desktop_portal",
         }
+
     if is_cancelled():
         return {
             "ok": False,
@@ -788,7 +755,7 @@ def execute_portal_ctrl_v(
             "backend": "wayland_remote_desktop_portal",
         }
 
-    # 2. Strict fail-closed PermissionStore pre-flight (validates caller app_id + non-empty data).
+    # 3. Strict fail-closed PermissionStore pre-flight (validates caller app_id + non-empty data).
     perm_state = portal.check_restore_token(restore_token)
     if perm_state != "valid":
         if perm_state == "revoked":
@@ -953,31 +920,45 @@ def execute_portal_ctrl_v(
                 res["new_restore_token"] = new_token
             return res
 
-        # 3. Revalidate focus, clipboard digest, and cancellation IMMEDIATELY before Ctrl+V!
-        if not focus_check():
+        # 4. FINAL NON-FOCUS-STEALING GATES IMMEDIATELY BEFORE Ctrl+V (zero `wl-paste`!):
+        #    (a) ownership check -> (b) AT-SPI focus check -> (c) final ownership + cancel check.
+        own_mid = ownership_check()
+        if own_mid != "owned":
             res = {
                 "ok": False,
                 "status": "skipped",
-                "reason": "focus_changed",
+                "reason": _ownership_failure_reason(own_mid),
                 "backend": "wayland_remote_desktop_portal",
             }
             if new_token:
                 res["new_restore_token"] = new_token
             return res
 
-        clip_after = clipboard_check()
-        if clip_after != "match":
-            clip_reason = (
+        final_focus = _normalize_focus_result(focus_check())
+        if final_focus != "matched":
+            reason_final = (
                 "cancelled"
-                if clip_after == "cancelled"
-                else "clipboard_changed"
-                if clip_after == "changed"
-                else "clipboard_unverified"
+                if final_focus == "cancelled"
+                else "ambiguous_active_window"
+                if final_focus == "ambiguous_active_window"
+                else "focus_changed"
             )
             res = {
                 "ok": False,
                 "status": "skipped",
-                "reason": clip_reason,
+                "reason": reason_final,
+                "backend": "wayland_remote_desktop_portal",
+            }
+            if new_token:
+                res["new_restore_token"] = new_token
+            return res
+
+        own_final = ownership_check()
+        if own_final != "owned":
+            res = {
+                "ok": False,
+                "status": "skipped",
+                "reason": _ownership_failure_reason(own_final),
                 "backend": "wayland_remote_desktop_portal",
             }
             if new_token:
@@ -995,7 +976,7 @@ def execute_portal_ctrl_v(
                 res["new_restore_token"] = new_token
             return res
 
-        # 4. Send ONLY Ctrl+V ONCE; always release held modifiers on failure; NEVER retry!
+        # 5. Send ONLY Ctrl+V ONCE; always release held modifiers on failure; NEVER retry!
         held: list[int] = []
         try:
             portal.notify_keyboard_keysym(session_handle, KEYSYM_CONTROL_L, KEY_STATE_PRESSED)
@@ -1070,22 +1051,28 @@ def _make_atspi_focus_checker(
     atspi_worker: Any,
     atspi: Any,
     pinned: dict[str, Any],
-) -> Callable[[], bool]:
+) -> Callable[[], str]:
     preferred_pid = pinned.get("app_pid") if isinstance(pinned.get("app_pid"), int) else None
 
-    def _check() -> bool:
+    def _check() -> str:
         if _is_cancelled():
-            return False
+            return "cancelled"
         current, node, reason = atspi_worker._inspect_active_target(
             atspi, preferred_pid=preferred_pid
         )
+        if reason == "cancelled":
+            return "cancelled"
+        if reason == "ambiguous_active_window":
+            return "ambiguous_active_window"
+        if reason == "target_unavailable":
+            return "target_unavailable"
         if reason != "ok" or node is None or not atspi_worker._snapshots_match(pinned, current):
-            return False
+            return "focus_changed"
         if not isinstance(current, dict):
-            return False
+            return "focus_changed"
         if str(current.get("app_name", "")).strip().lower() != "orca-ide":
-            return False
-        return True
+            return "focus_changed"
+        return "matched"
 
     return _check
 
@@ -1161,20 +1148,23 @@ def main() -> int:
     if action == "paste_ctrl_v":
         pinned = request.get("pinned")
         restore_token = str(request.get("restore_token", "") or "").strip()
-        expected_sha256 = str(request.get("clipboard_sha256", "") or "").strip()
-        expected_byte_len = request.get("clipboard_byte_len")
-        if (
-            not isinstance(pinned, dict)
-            or not expected_sha256
-            or not isinstance(expected_byte_len, int)
-            or expected_byte_len <= 0
-        ):
+        ownership_fd_raw = request.get("ownership_fd")
+        ownership_fd = (
+            int(ownership_fd_raw)
+            if isinstance(ownership_fd_raw, int) and ownership_fd_raw >= 0
+            else None
+        )
+        if not isinstance(pinned, dict) or ownership_fd is None:
             sys.stdout.write(
                 json.dumps(
                     {
                         "ok": False,
                         "status": "skipped",
-                        "reason": "invalid_paste_request",
+                        "reason": (
+                            "clipboard_ownership_unverified"
+                            if isinstance(pinned, dict)
+                            else "invalid_paste_request"
+                        ),
                         "backend": "wayland_remote_desktop_portal",
                     }
                 )
@@ -1206,11 +1196,7 @@ def main() -> int:
         res = execute_portal_ctrl_v(
             portal,
             focus_check=_make_atspi_focus_checker(atspi_worker, atspi, pinned),
-            clipboard_check=lambda: verify_wayland_clipboard_digest(
-                expected_sha256,
-                expected_byte_len,
-                is_cancelled=_is_cancelled,
-            ),
+            ownership_check=lambda: check_ownership_fd(ownership_fd),
             restore_token=restore_token,
             is_cancelled=_is_cancelled,
             start_timeout_s=start_timeout_s,
