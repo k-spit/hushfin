@@ -25,10 +25,11 @@ jobs:
         uses: astral-sh/setup-uv@v5
         with:
           python-version: ${{ matrix.python-version }}
+          enable-cache: false
 
       - name: Create virtual environment and install dependencies
         run: |
-          uv venv --python ${{ matrix.python-version }} .venv
+          uv venv --clear --python ${{ matrix.python-version }} .venv
           uv pip install --python .venv/bin/python -e ".[dev]"
           uv pip install --python .venv/bin/python "git+https://github.com/k-spit/mcp-cordon.git@b78f23c402b465abc412ba5293e22c9484b57a79#subdirectory=packages/py"
 
@@ -51,7 +52,7 @@ jobs:
 
       - name: Isolated wheel CLI smoke test
         run: |
-          uv venv --python ${{ matrix.python-version }} /tmp/hushfin-smoke-venv
+          uv venv --clear --python ${{ matrix.python-version }} /tmp/hushfin-smoke-venv
           uv pip install --python /tmp/hushfin-smoke-venv/bin/python --no-deps dist/hushfin-*.whl
           /tmp/hushfin-smoke-venv/bin/hushfin --version
           /tmp/hushfin-smoke-venv/bin/hushfin-ctl --help
