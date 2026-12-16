@@ -61,15 +61,15 @@ Starting in Phase 1, every milestone records raw runs (`n >= 20`, `p50` / `p95`,
 
 ## 4. Verified Milestone 1 Local Results (`v0.1.0a1`, 2026-12-16)
 
-- **Artifact:** [`benchmarks/results/m1-2026-12-16.json`](benchmarks/results/m1-2026-12-16.json)
+- **Artifact:** [`benchmarks/results/m1-2026-12-16.json`](benchmarks/results/m1-2026-12-16.json) (recorded against code commit `46a7ac6`)
 - **Command:** `hushfin bench --runs 20 --output benchmarks/results/m1-2026-12-16.json`
 - **Hardware / Runtime Profile:** Ubuntu `24.04.5 LTS` (`Linux x86_64`, 16 threads, `AMD Ryzen 7 5700X3D`, `62 GiB` RAM), Python `3.12.3`, PipeWire `1.0.5`, `Logitech H570e Stereo` explicit output sink (`input_node_muted = true`, intentionally untouched), `orca-ide 1.4.308`, `mcp-cordon 0.2.0`.
 
 | Metric (`n = 20`) | Measured `p50` | Measured `p95` | Min / Max | Target (`p50` / `p95`) | Status |
 |---|---|---|---|---|---|
-| **Barge-in / `STOP` + PipeWire `pw-play` Flush** (`H570e` sink, `SynthToneTts`, end-to-end socket round-trip) | `24.21 ms` | `28.69 ms` | `14.40` / `28.70 ms` | `<= 30 ms` / `<= 50 ms` | **PASS** |
-| **Server-side `PipeWireAudioIO.flush()` only** | `23.99 ms` | `27.70 ms` | `14.08` / `27.88 ms` | `<= 30 ms` / `<= 50 ms` | **PASS** |
-| **Read-only Orca Status (`bot item list` + `agent list`, concurrent)** | `250.15 ms` | `260.32 ms` | `243.32` / `322.18 ms` | `<= 200 ms` / `<= 400 ms` | **`p95` PASS** (`p50` ~50 ms above target due to CLI cold spawn floor `~243 ms`) |
-| **Read-only Orca Full Snapshot (4 concurrent calls)** | `269.55 ms` | `282.42 ms` | `258.21` / `297.84 ms` | Reference | Recorded (`~4.7x` faster than sequential `~1,265 ms`) |
-| **`mcp-cordon` Redaction (synthetic credential fixture)** | `0.047 ms` | `0.061 ms` | `0.046` / `0.062 ms` (cold `0.088 ms`) | `<= 5 ms` / `<= 15 ms` | **PASS** (`100%` redacted) |
+| **Barge-in / `STOP` + PipeWire `pw-play` Flush** (`H570e` sink, `SynthToneTts`, end-to-end socket round-trip) | `3.42 ms` | `3.45 ms` | `3.36` / `3.55 ms` | `<= 30 ms` / `<= 50 ms` | **PASS** |
+| **Server-side `PipeWireAudioIO.flush()` only** | `3.15 ms` | `3.16 ms` | `3.13` / `3.16 ms` | `<= 30 ms` / `<= 50 ms` | **PASS** |
+| **Read-only Orca Status (`bot item list` + `agent list`, concurrent)** | `251.38 ms` | `262.27 ms` | `239.43` / `262.63 ms` | `<= 200 ms` / `<= 400 ms` | **`p95` PASS** (`passed: false` — `p50` ~51 ms above target due to CLI cold spawn floor `~239 ms`) |
+| **Read-only Orca Full Snapshot (4 concurrent calls)** | `265.93 ms` | `289.70 ms` | `256.40` / `346.15 ms` | Reference | Recorded (`~4.7x` faster than sequential `~1,265 ms`) |
+| **`mcp-cordon` Redaction (synthetic credential fixture)** | `0.049 ms` | `0.062 ms` | `0.046` / `0.089 ms` (cold `0.085 ms`) | `<= 5 ms` / `<= 15 ms` | **PASS** (`100%` redacted) |
 | **Live H570e Mic PTT + Local ONNX STT (`onnx-asr`) / TTS (`piper-tts`)** | *Pending* | *Pending* | *Pending* | `<= 250 ms` / `<= 450 ms` (STT); `<= 150 ms` / `<= 300 ms` (TTFA) | Pending owner manual unmute of H570e input + live spoken verification |

@@ -92,12 +92,12 @@ hushfin-ctl stop
 hushfin bench --runs 20 --output benchmarks/results/m1-2026-12-16.json
 ```
 
-### Verified Milestone 1 Highlights (2026-12-16)
+### Verified Milestone 1 Highlights (2026-12-16, commit `46a7ac6`)
 
-- **Barge-in / `STOP` + PipeWire `H570e` flush (`n = 20`):** `24.21 ms` p50 / `28.69 ms` p95 (`<= 30 / 50 ms` target **PASS**).
-- **Read-only Orca status (`bot item list` + `agent list`, concurrent, `n = 20`):** `250.15 ms` p50 / `260.32 ms` p95 (full 4-call snapshot `269.55 ms` p50).
-- **`mcp-cordon` redaction (`n = 20`):** `0.047 ms` p50 / `0.061 ms` p95 (`100%` synthetic secrets redacted).
-- **Pending owner verification:** Live spoken microphone PTT capture on the Logitech H570e once the owner manually unmutes the H570e input source.
+- **Barge-in / `STOP` + PipeWire `H570e` flush (`SynthToneTts`, `n = 20`):** `3.42 ms` p50 / `3.45 ms` p95 (`<= 30 / 50 ms` target **PASS**; server-side flush `3.15 ms` p50).
+- **Read-only Orca status (`bot item list` + `agent list`, concurrent, `n = 20`):** `251.38 ms` p50 / `262.27 ms` p95 (`p95 <= 400 ms` **PASS**, `p50` missed `<= 200 ms` target — `passed: false` in JSON — due to CLI cold spawn floor `~239 ms`; full 4-call snapshot `265.93 ms` p50).
+- **`mcp-cordon` redaction (`n = 20`):** `0.049 ms` p50 / `0.062 ms` p95 (`100%` synthetic secrets redacted, **PASS**).
+- **Pending owner verification:** Live spoken microphone PTT capture on the Logitech H570e (and local ONNX STT/TTS inference timings) once the owner manually unmutes the H570e input source.
 
 ---
 
