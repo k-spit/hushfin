@@ -27,6 +27,7 @@ from hushfin.orca.bridge import (
     OrcaBridgeTimeoutError,
     OrcaVoiceBridge,
     _extract_reply_from_check_result,
+    _is_reply_subject,
     cap_spoken_text,
     clean_for_speech,
     disabled_bridge_message,
@@ -734,9 +735,9 @@ def test_extract_reply_real_54_message_batch_sender_and_noise_filtering() -> Non
         {
             "id": "msg_52",
             "type": "status",
-            "from": "bot:NEXUS",
+            "from": "worker:monitor",
             "subject": "Status ping",
-            "body": "Bot status noise should be ignored.",
+            "body": "Non-bot status is only a fallback; the bot sender is preferred.",
             "priority": "low",
             "payload": {},
         }
@@ -819,7 +820,7 @@ def test_extract_reply_real_54_message_batch_sender_and_noise_filtering() -> Non
         {"messages": fallback_messages}, bot_name="NEXUS"
     ) == "Newest handoff."
 
-    # Noise-only batch returns None (never speaks worker_done/escalation/status).
+    # Lifecycle-noise-only batch returns None (never speaks worker_done/escalation).
     noise_only = [
         {
             "id": "n1",
@@ -828,15 +829,6 @@ def test_extract_reply_real_54_message_batch_sender_and_noise_filtering() -> Non
             "subject": "done",
             "body": "Done.",
             "priority": "normal",
-            "payload": {},
-        },
-        {
-            "id": "n2",
-            "type": "status",
-            "from": "bot:NEXUS",
-            "subject": "st",
-            "body": "Running.",
-            "priority": "low",
             "payload": {},
         },
         {
@@ -1483,3 +1475,149 @@ def test_terminal_gone_error_classifier_is_precise() -> None:
     assert not _is_terminal_gone_error(OrcaBridgeError("Failed executing Orca bridge command"))
     # And a terminal-gone envelope is never mistaken for a stale Run.
     assert not _is_stale_run_error(_e("stable_pane_required", "no stable pane identity"))
+
+
+# ---------------------------------------------------------------------------
+# 4. Reply selection against the real observed `orchestration reply` shape
+# ---------------------------------------------------------------------------
+
+OWN_HANDLE = "term_bd27309b-0000-4000-8000-00000000cafe"
+NEXUS_SESSION = "orca_session_id:7f3c2a10-5b6d-4e8f-9a1b-2c3d4e5f6a7b"
+
+
+def _msg(
+    msg_id: str,
+    msg_type: str,
+    sender: str,
+    subject: str,
+    body: str,
+) -> dict[str, object]:
+    return {
+        "id": msg_id,
+        "type": msg_type,
+        "from": sender,
+        "subject": subject,
+        "body": body,
+        "priority": "normal",
+        "payload": {},
+    }
+
+
+def _observed_batch() -> list[dict[str, object]]:
+    """Real shape: NEXUS answered via `orchestration reply` => type status, session-id sender."""
+    return [
+        _msg("m1", "worker_done", "worker:codex", "Finished", "Worker finished noise."),
+        _msg("m2", "question", OWN_HANDLE, "Hushfin voice prompt", "Our own outgoing prompt."),
+        _msg("m3", "escalation", "worker:claude", "Blocked", "Escalation noise."),
+        _msg(
+            "msg_79b98936b024",
+            "status",
+            NEXUS_SESSION,
+            "Re: Hushfin voice prompt",
+            "NEXUS is waiting on two review items.",
+        ),
+        _msg("m5", "worker_done", "worker:codex", "Finished again", "Late worker noise."),
+        _msg("m6", "question", OWN_HANDLE, "Hushfin voice prompt", "Our own later prompt."),
+    ]
+
+
+def test_extract_reply_accepts_observed_status_reply_from_session_id_sender() -> None:
+    result = {"messages": _observed_batch()}
+    selected = _extract_reply_from_check_result(
+        result, bot_name="NEXUS", own_handle=OWN_HANDLE
+    )
+    assert selected == "NEXUS is waiting on two review items."
+
+    # A lone observed reply (exact check --json shape) is also accepted.
+    lone = {"messages": [_observed_batch()[3]]}
+    assert _extract_reply_from_check_result(lone, bot_name="NEXUS", own_handle=OWN_HANDLE) == (
+        "NEXUS is waiting on two review items."
+    )
+
+
+def test_extract_reply_excludes_own_terminal_messages() -> None:
+    own_only = {"messages": [_msg("o1", "status", OWN_HANDLE, "Re: Hushfin voice prompt", "Echo.")]}
+    assert _extract_reply_from_check_result(own_only, own_handle=OWN_HANDLE) is None
+    # Without knowing our handle the same message would be a candidate.
+    assert _extract_reply_from_check_result(own_only) == "Echo."
+
+    noise_and_own = {"messages": _observed_batch()[:3] + _observed_batch()[4:]}
+    assert (
+        _extract_reply_from_check_result(noise_and_own, bot_name="NEXUS", own_handle=OWN_HANDLE)
+        is None
+    )
+
+
+def test_extract_reply_subject_tier_beats_newer_non_reply_messages() -> None:
+    messages = [
+        _msg("a", "status", NEXUS_SESSION, "re: HUSHFIN VOICE PROMPT", "The real answer."),
+        _msg("b", "status", "worker:other", "Unrelated status", "Newer unrelated status."),
+        _msg("c", "handoff", "bot:NEXUS", "Heads up", "Newer bot handoff."),
+    ]
+    assert _extract_reply_from_check_result(
+        {"messages": messages}, bot_name="NEXUS", own_handle=OWN_HANDLE
+    ) == "The real answer."
+
+    # Newest Re: message wins among several.
+    messages.append(
+        _msg("d", "status", NEXUS_SESSION, "Re: Hushfin voice prompt", "Newest answer.")
+    )
+    assert _extract_reply_from_check_result(
+        {"messages": messages}, own_handle=OWN_HANDLE
+    ) == "Newest answer."
+
+    # `Re:` alone, or our subject without `Re:`, does not form the subject tier.
+    assert not _is_reply_subject("Re: something else")
+    assert not _is_reply_subject("Hushfin voice prompt")
+    assert _is_reply_subject("  RE: Hushfin voice prompt ")
+
+
+def test_extract_reply_fallback_accepts_status_but_not_worker_noise_and_prefers_bot() -> None:
+    # No `Re:` subject: newest non-own, non-lifecycle message wins; status IS accepted.
+    only_status = [
+        _msg("a", "worker_done", "worker:x", "Done", "Noise."),
+        _msg("b", "status", NEXUS_SESSION, "Answer without prefix", "Plain status answer."),
+        _msg("c", "escalation", "worker:y", "Esc", "Noise."),
+    ]
+    assert _extract_reply_from_check_result(
+        {"messages": only_status}, bot_name="NEXUS", own_handle=OWN_HANDLE
+    ) == "Plain status answer."
+
+    # Bot-name match is a preference within the tier, never a requirement.
+    mixed = [
+        _msg("a", "reply", "bot:NEXUS", "Topic", "Bot answer."),
+        _msg("b", "status", NEXUS_SESSION, "Topic", "Session answer."),
+    ]
+    assert _extract_reply_from_check_result(
+        {"messages": mixed}, bot_name="NEXUS", own_handle=OWN_HANDLE
+    ) == "Bot answer."
+    assert _extract_reply_from_check_result(
+        {"messages": mixed[1:]}, bot_name="NEXUS", own_handle=OWN_HANDLE
+    ) == "Session answer."
+
+
+def test_bridge_end_to_end_with_observed_status_reply_caps_and_redacts(tmp_path: Path) -> None:
+    reply_secret = "ghp_" + "Z9y8X7w6V5u4T3s2R1q0P9o8N7m6L5k4J3i2"
+    long_body = (
+        " ".join(f"Sentence {i} reports that item {i} is fine." for i in range(1, 60))
+        + f" Token {reply_secret} stays hidden."
+    )
+    terminals = FakeOrcaTerminals(existing=[_terminal_entry(OWN_HANDLE)])
+    h = _BridgeHarness(tmp_path, terminals)
+    batch = _observed_batch()
+    batch[3] = _msg(
+        "msg_79b98936b024", "status", NEXUS_SESSION, "Re: Hushfin voice prompt", long_body
+    )
+    h.check_payload = {"ok": True, "result": {"messages": batch}}
+
+    reply = h.bridge.send_prompt("What is NEXUS waiting on?")
+
+    assert reply.run_id == "run_1"
+    assert _flag(h.checks[0], "--terminal") == OWN_HANDLE
+    assert reply_secret not in reply.raw_reply
+    assert reply.redacted is True
+    assert "Sentence 59" in reply.raw_reply
+    assert len(reply.spoken_text) <= MAX_SPOKEN_CHARS
+    assert "Worker finished noise" not in reply.raw_reply
+    assert "Our own" not in reply.raw_reply
+    assert reply.spoken_text.endswith("Details are in the chat.")

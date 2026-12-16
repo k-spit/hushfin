@@ -49,8 +49,10 @@ _MD_STRIKE_RE = re.compile(r"~~([^\n~]{1,500})~~")
 _FENCE_LINE_RE = re.compile(r"^[ \t]*(`{3,}|~{3,})")
 _SENTENCE_END_RE = re.compile(r"[.!?](?:\s|$)")
 
-_NOISE_MESSAGE_TYPES: frozenset[str] = frozenset({"worker_done", "escalation", "status"})
-_REPLY_MESSAGE_TYPES: frozenset[str] = frozenset({"question", "reply", "handoff"})
+BRIDGE_PROMPT_SUBJECT = "Hushfin voice prompt"
+# The bridge Run is dedicated to this bridge. `orchestration reply` always yields type `status`,
+# so only worker lifecycle messages are excluded from reply candidates.
+_NOISE_MESSAGE_TYPES: frozenset[str] = frozenset({"worker_done", "escalation"})
 _STALE_RUN_ERROR_CODES: frozenset[str] = frozenset(
     {
         "run_not_found",
@@ -460,6 +462,20 @@ def _extract_message_sender(entry: Any) -> str:
     return ""
 
 
+def _extract_message_subject(entry: Any) -> str:
+    if not isinstance(entry, dict):
+        return ""
+    val = entry.get("subject")
+    if isinstance(val, str) and val.strip():
+        return val.strip()
+    payload = entry.get("payload")
+    if isinstance(payload, dict):
+        nested = payload.get("subject")
+        if isinstance(nested, str) and nested.strip():
+            return nested.strip()
+    return ""
+
+
 def _sender_matches_bot(sender: str, bot_name: str) -> bool:
     sender_norm = sender.strip().lower()
     bot_norm = bot_name.strip().lower()
@@ -468,12 +484,28 @@ def _sender_matches_bot(sender: str, bot_name: str) -> bool:
     return sender_norm == f"bot:{bot_norm}" or bot_norm in sender_norm
 
 
+def _is_reply_subject(subject: str) -> bool:
+    subj = subject.strip().lower()
+    return subj.startswith("re:") and BRIDGE_PROMPT_SUBJECT.lower() in subj
+
+
 def _extract_reply_from_check_result(
     result: dict[str, Any],
     *,
     bot_name: str | None = None,
+    own_handle: str | None = None,
 ) -> str | None:
-    """Select the single newest relevant reply from `orchestration check --wait --json` output."""
+    """Select the single newest relevant reply from `orchestration check --wait --json` output.
+
+    The bridge Run is dedicated to this bridge, so any message not sent by our own terminal handle
+    is a candidate. Selection (always a single message, never the whole batch):
+
+    1. newest non-own message whose subject is `Re: ...Hushfin voice prompt...`;
+    2. otherwise the newest non-own message whose type is not `worker_done`/`escalation`
+       (`orchestration reply` yields type `status`, which is therefore accepted).
+
+    Within a tier a sender matching `bot_name` is preferred, never required.
+    """
     candidates: list[Any] = []
     for container_key in ("messages", "deliveries", "items", "inbox"):
         items = result.get(container_key)
@@ -498,33 +530,36 @@ def _extract_reply_from_check_result(
                 else:
                     candidates.append(entry)
 
-    parsed_entries: list[tuple[str, str, str]] = []
+    own = own_handle.strip() if own_handle else ""
+    parsed_entries: list[tuple[str, str, str, str]] = []
     for entry in candidates:
         text = _extract_message_text(entry)
-        if text:
-            parsed_entries.append(
-                (_extract_message_sender(entry), _extract_message_type(entry), text)
-            )
+        if not text:
+            continue
+        sender = _extract_message_sender(entry)
+        if own and sender == own:
+            continue
+        parsed_entries.append(
+            (sender, _extract_message_type(entry), _extract_message_subject(entry), text)
+        )
 
     if parsed_entries:
-        # 1. Prefer the newest non-noise message whose sender matches the configured bot.
-        if bot_name:
-            for sender, msg_type, text in reversed(parsed_entries):
-                if msg_type in _NOISE_MESSAGE_TYPES:
-                    continue
-                if _sender_matches_bot(sender, bot_name):
-                    return text
+        tiers = (
+            [e for e in reversed(parsed_entries) if _is_reply_subject(e[2])],
+            [e for e in reversed(parsed_entries) if e[1] not in _NOISE_MESSAGE_TYPES],
+        )
+        for tier in tiers:
+            if not tier:
+                continue
+            if bot_name:
+                for sender, _msg_type, _subject, text in tier:
+                    if _sender_matches_bot(sender, bot_name):
+                        return text
+            return tier[0][3]
+        return None
 
-        # 2. Fall back to the newest message of conversational reply types (never the whole batch).
-        for _sender, msg_type, text in reversed(parsed_entries):
-            if msg_type in _REPLY_MESSAGE_TYPES:
-                return text
-
-        # 3. Minimal untyped/senderless payload compatibility (single newest entry only).
-        for sender, msg_type, text in reversed(parsed_entries):
-            if not sender and not msg_type:
-                return text
-
+    if candidates:
+        # Every candidate was our own message (or empty): nothing to speak.
         return None
 
     if _extract_message_type(result) in _NOISE_MESSAGE_TYPES:
@@ -877,7 +912,7 @@ class OrcaVoiceBridge:
             "--type",
             "question",
             "--subject",
-            "Hushfin voice prompt",
+            BRIDGE_PROMPT_SUBJECT,
             "--body-file",
             str(body_path),
             "--json",
@@ -1068,7 +1103,9 @@ class OrcaVoiceBridge:
                 # The prompt may already be delivered: never resend; rebuild identity next time.
                 self._invalidate_identity()
             raise
-        extracted = _extract_reply_from_check_result(check_result, bot_name=self._bot_name)
+        extracted = _extract_reply_from_check_result(
+            check_result, bot_name=self._bot_name, own_handle=handle
+        )
         if not extracted:
             raise OrcaBridgeTimeoutError(
                 f"No reply message received from {self._bot_name} within "
