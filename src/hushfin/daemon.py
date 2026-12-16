@@ -6,6 +6,7 @@ import inspect
 import signal
 import threading
 import time
+from collections import deque
 from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
 from typing import Any, Literal
@@ -13,6 +14,11 @@ from typing import Any, Literal
 from hushfin.audio.cues import CuePlayer
 from hushfin.audio.ducking import DEFAULT_INITIAL_DUCK_WAIT_S, StreamDucker, journal_exists
 from hushfin.audio.pipewire import PipeWireError, zero_bytearray
+from hushfin.clipboard.paste import (
+    DictationPaster,
+    PasteResult,
+    PinResult,
+)
 from hushfin.clipboard.wayland import ClipboardAdapter, ClipboardError, DryRunClipboard
 from hushfin.config import (
     DEFAULT_DUCK_LEVEL_PERCENT,
@@ -169,12 +175,14 @@ class HushfinDaemon:
         orca_read: OrcaReadAdapter | None = None,
         orca_bridge: OrcaVoiceBridge | None = None,
         clipboard: ClipboardAdapter | None = None,
+        paster: DictationPaster | None = None,
         socket_path: Path | None = None,
         language: LanguageCode = "auto",
         keep_audio: bool = False,
         max_capture_seconds: float = 120.0,
         audio_cues: bool = True,
         audit_dictation_text: bool = False,
+        dictate_auto_paste: bool = False,
         orca_prompt_bridge: bool = False,
         duck_other_apps: bool = False,
         duck_level_percent: int = DEFAULT_DUCK_LEVEL_PERCENT,
@@ -203,6 +211,10 @@ class HushfinDaemon:
         self._max_capture_seconds = max(0.05, float(max_capture_seconds))
         self._audio_cues_enabled = bool(audio_cues)
         self._audit_dictation_text = bool(audit_dictation_text)
+        if isinstance(dictate_auto_paste, bool) is False:
+            raise ValueError("dictate_auto_paste must be a boolean.")
+        self._dictate_auto_paste = dictate_auto_paste
+        self._paster: DictationPaster | None = paster
         self._orca_prompt_bridge = bool(orca_prompt_bridge)
         self._preload_enabled = bool(preload) and not bool(dry_run)
         self._dry_run = bool(dry_run)
@@ -247,6 +259,11 @@ class HushfinDaemon:
         self._turns_completed: int = 0
         self._preloaded: bool = False
         self._last_error: str | None = None
+        self._dictate_pin_gen: int | None = None
+        self._dictate_pin_result: PinResult | None = None
+        self._dictate_pin_ready: threading.Event | None = None
+        self._dictate_pasted_gens: deque[int] = deque(maxlen=64)
+        self._last_dictate_paste: dict[str, Any] | None = None
         self._shutting_down: bool = False
         self._server: ControlSocketServer | None = None
 
@@ -408,6 +425,10 @@ class HushfinDaemon:
             "language": self._language,
             "keep_audio": self._keep_audio,
             "audio_cues": self._audio_cues_enabled,
+            "dictate_auto_paste": self._dictate_auto_paste,
+            "last_dictate_paste": (
+                dict(self._last_dictate_paste) if self._last_dictate_paste is not None else None
+            ),
             "orca_prompt_bridge": self._orca_prompt_bridge,
             "duck_other_apps": self._duck_other_apps,
             "ducking_active": bool(self._ducker is not None and self._ducker.active),
@@ -560,6 +581,11 @@ class HushfinDaemon:
             )
             stop_ev = threading.Event()
             cancel_ev = threading.Event()
+            pin_ready: threading.Event | None = (
+                threading.Event()
+                if mode == "dictate" and self._dictate_auto_paste and not self._dry_run
+                else None
+            )
 
             with self._lock:
                 late_reject = self._reject_start_if_unavailable_unlocked(canonical_cmd)
@@ -571,6 +597,9 @@ class HushfinDaemon:
                 self._active_mode = mode
                 self._capture_stop_event = stop_ev
                 self._cancel_event = cancel_ev
+                self._dictate_pin_gen = gen if pin_ready is not None else None
+                self._dictate_pin_result = None
+                self._dictate_pin_ready = pin_ready
                 self._last_error = None
                 worker = threading.Thread(
                     target=self._run_turn_worker,
@@ -593,6 +622,40 @@ class HushfinDaemon:
             extra=self.status_dict(),
         )
 
+    def _pin_dictate_target(self, gen: int, pin_ready: threading.Event | None) -> None:
+        """Pin the focused editable chat target at dictation-finish time (fail-safe)."""
+        if pin_ready is None:
+            return
+        try:
+            if not self._is_current_gen(gen) or not self._dictate_auto_paste or self._dry_run:
+                return
+            paster = self._paster
+            if paster is None:
+                pin_res = PinResult(
+                    pinned=None,
+                    reason="backend_unavailable",
+                    detail="No dictation paster backend configured.",
+                )
+            else:
+                try:
+                    pin_res = paster.pin_focused_target()
+                except Exception as exc:
+                    safe_err = self._redactor.redact_text(str(exc)).text
+                    pin_res = PinResult(
+                        pinned=None,
+                        reason="process_error",
+                        detail=f"Target pin failed: {safe_err}",
+                    )
+            with self._lock:
+                if (
+                    self._turn_generation == gen
+                    and self._dictate_pin_gen == gen
+                    and self._dictate_pin_result is None
+                ):
+                    self._dictate_pin_result = pin_res
+        finally:
+            pin_ready.set()
+
     def _stop_listening_and_process(
         self,
         canonical_cmd: str,
@@ -607,13 +670,21 @@ class HushfinDaemon:
                     detail=f"state changed to {self._state.value}",
                     extra=self._status_dict_unlocked(),
                 )
+            gen = self._turn_generation
             stop_ev = self._capture_stop_event
             active_mode = self._active_mode or requested_mode
+            pin_ready = (
+                self._dictate_pin_ready
+                if active_mode == "dictate" and self._dictate_pin_gen == gen
+                else None
+            )
             self._state = DaemonState.PROCESSING
 
         if stop_ev is not None:
             stop_ev.set()
         self._cues.play("send_done")
+        if active_mode == "dictate" and pin_ready is not None:
+            self._pin_dictate_target(gen, pin_ready)
         return ControlResponse(
             ok=True,
             command=canonical_cmd,
@@ -635,8 +706,12 @@ class HushfinDaemon:
             abort_gen = self._turn_generation
             cancel_ev = self._cancel_event
             stop_ev = self._capture_stop_event
+            pin_ready = self._dictate_pin_ready
             self._cancel_event = None
             self._capture_stop_event = None
+            self._dictate_pin_gen = None
+            self._dictate_pin_result = None
+            self._dictate_pin_ready = None
             self._active_mode = None
             self._state = DaemonState.IDLE
 
@@ -644,6 +719,8 @@ class HushfinDaemon:
             cancel_ev.set()
         if stop_ev is not None:
             stop_ev.set()
+        if pin_ready is not None:
+            pin_ready.set()
         if self._orca_bridge is not None:
             self._orca_bridge.cancel_active_wait()
         self._cues.cancel()
@@ -740,6 +817,7 @@ class HushfinDaemon:
                 # If capture ended due to max_capture_seconds timeout (still in LISTENING_*
                 # and stop_ev not set), transition cleanly to PROCESSING and emit send_done cue.
                 auto_stopped = False
+                auto_pin_ready: threading.Event | None = None
                 with self._lock:
                     if self._turn_generation != gen or cancel_ev.is_set():
                         return
@@ -749,9 +827,13 @@ class HushfinDaemon:
                         and not stop_ev.is_set()
                     ):
                         auto_stopped = True
+                        if mode == "dictate" and self._dictate_pin_gen == gen:
+                            auto_pin_ready = self._dictate_pin_ready
                     self._state = DaemonState.PROCESSING
                 if auto_stopped:
                     self._cues.play("send_done")
+                    if mode == "dictate" and auto_pin_ready is not None:
+                        self._pin_dictate_target(gen, auto_pin_ready)
 
                 transcript = self._stt.transcribe(
                     pcm,
@@ -802,6 +884,45 @@ class HushfinDaemon:
                     self._active_mode = None
                     self._capture_stop_event = None
                     self._cancel_event = None
+                    if self._dictate_pin_gen == gen:
+                        pin_ready = self._dictate_pin_ready
+                        self._dictate_pin_gen = None
+                        self._dictate_pin_result = None
+                        self._dictate_pin_ready = None
+                        if pin_ready is not None:
+                            pin_ready.set()
+
+    def _record_dictate_paste(self, gen: int, result: PasteResult) -> None:
+        status_dict = result.to_status_dict()
+        with self._lock:
+            if self._turn_generation == gen:
+                self._last_dictate_paste = status_dict
+
+    def _await_dictate_pin(
+        self,
+        gen: int,
+        cancel_ev: threading.Event,
+    ) -> PinResult | None:
+        with self._lock:
+            if self._turn_generation != gen or self._dictate_pin_gen != gen:
+                return None
+            pin_ready = self._dictate_pin_ready
+            existing = self._dictate_pin_result
+        if existing is not None:
+            return existing
+        if pin_ready is not None:
+            deadline = time.monotonic() + 2.0
+            while not pin_ready.is_set():
+                if cancel_ev.is_set() or not self._is_current_gen(gen):
+                    return None
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                pin_ready.wait(timeout=min(0.02, remaining))
+        with self._lock:
+            if self._turn_generation != gen or self._dictate_pin_gen != gen:
+                return None
+            return self._dictate_pin_result
 
     def _finish_dictate_turn(
         self,
@@ -813,8 +934,15 @@ class HushfinDaemon:
             return
         stripped = raw_text.strip()
         if not stripped:
+            if self._dictate_auto_paste:
+                empty_paste = PasteResult(status="skipped", reason="empty_text")
+                self._record_dictate_paste(gen, empty_paste)
             if self._audit is not None:
-                self._audit.log_event("daemon_dictate", {"empty": True, "copied": False})
+                empty_payload: dict[str, Any] = {"empty": True, "copied": False}
+                if self._dictate_auto_paste:
+                    empty_payload["paste_status"] = "skipped"
+                    empty_payload["paste_reason"] = "empty_text"
+                self._audit.log_event("daemon_dictate", empty_payload)
             return
 
         try:
@@ -824,13 +952,81 @@ class HushfinDaemon:
             with self._lock:
                 if self._turn_generation == gen:
                     self._last_error = safe_err
+            if self._dictate_auto_paste:
+                self._record_dictate_paste(
+                    gen,
+                    PasteResult(status="skipped", reason="clipboard_failed"),
+                )
             self._cues.play("error")
             if self._audit is not None:
-                self._audit.log_event(
-                    "daemon_dictate_error",
-                    {"error": safe_err},
-                )
+                err_payload: dict[str, Any] = {"error": safe_err}
+                if self._dictate_auto_paste:
+                    err_payload["paste_status"] = "skipped"
+                    err_payload["paste_reason"] = "clipboard_failed"
+                self._audit.log_event("daemon_dictate_error", err_payload)
             return
+
+        if cancel_ev.is_set() or not self._is_current_gen(gen):
+            return
+
+        paste_res: PasteResult | None = None
+        if self._dictate_auto_paste:
+            if self._dry_run:
+                paste_res = PasteResult(
+                    status="skipped",
+                    reason="dry_run",
+                    backend="dry_run",
+                )
+            elif not copy_res.copied_text:
+                paste_res = PasteResult(status="skipped", reason="empty_text")
+            else:
+                pin_res = self._await_dictate_pin(gen, cancel_ev)
+                if cancel_ev.is_set() or not self._is_current_gen(gen):
+                    return
+                with self._lock:
+                    already_pasted = gen in self._dictate_pasted_gens
+                    if not already_pasted:
+                        self._dictate_pasted_gens.append(gen)
+                if already_pasted:
+                    paste_res = PasteResult(status="skipped", reason="duplicate_paste_prevented")
+                elif self._paster is None:
+                    paste_res = PasteResult(
+                        status="skipped",
+                        reason="backend_unavailable",
+                        detail="No dictation paster backend configured.",
+                    )
+                elif pin_res is None:
+                    paste_res = PasteResult(status="skipped", reason="target_unavailable")
+                elif pin_res.pinned is None:
+                    pin_status: Literal["skipped", "failed"] = (
+                        "failed" if pin_res.reason in ("process_error", "timeout") else "skipped"
+                    )
+                    paste_res = PasteResult(
+                        status=pin_status,
+                        reason=pin_res.reason,
+                        target_app=pin_res.target_app,
+                        target_role=pin_res.target_role,
+                        target_kind=pin_res.target_kind,
+                        detail=pin_res.detail,
+                    )
+                else:
+                    try:
+                        paste_res = self._paster.paste_pinned_target(
+                            pin_res.pinned,
+                            copy_res.copied_text,
+                            cancel_event=cancel_ev,
+                        )
+                    except Exception as exc:
+                        safe_paste_err = self._redactor.redact_text(str(exc)).text
+                        paste_res = PasteResult(
+                            status="failed",
+                            reason="process_error",
+                            target_app=pin_res.target_app,
+                            target_role=pin_res.target_role,
+                            target_kind=pin_res.target_kind,
+                            detail=f"Paste execution failed: {safe_paste_err}",
+                        )
+            self._record_dictate_paste(gen, paste_res)
 
         if cancel_ev.is_set() or not self._is_current_gen(gen):
             return
@@ -844,6 +1040,15 @@ class HushfinDaemon:
                 "char_count": copy_res.char_count,
                 "notified": copy_res.notified,
             }
+            if paste_res is not None:
+                payload["paste_status"] = paste_res.status
+                payload["paste_reason"] = paste_res.reason
+                payload["paste_backend"] = paste_res.backend
+                payload["paste_target_app"] = paste_res.target_app
+                payload["paste_target_role"] = paste_res.target_role
+                payload["paste_target_kind"] = paste_res.target_kind
+                payload["paste_verified"] = paste_res.verified
+                payload["paste_replaced_selection"] = paste_res.replaced_selection
             if self._audit_dictation_text:
                 payload["text"] = self._redactor.redact_text(copy_res.copied_text).text
             self._audit.log_event("daemon_dictate", payload)

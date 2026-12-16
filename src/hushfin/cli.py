@@ -20,6 +20,12 @@ from hushfin import __version__
 from hushfin.audio.ducking import pactl_available
 from hushfin.audio.pipewire import PipeWireAudioIO, PipeWireDiscovery, PipeWireError
 from hushfin.bench import run_m1_benchmarks
+from hushfin.clipboard.paste import (
+    AtspiDictationPaster,
+    DictationPaster,
+    DryRunDictationPaster,
+    probe_dictate_paste_capabilities,
+)
 from hushfin.clipboard.wayland import (
     ClipboardAdapter,
     DryRunClipboard,
@@ -121,6 +127,7 @@ def run_doctor(config: HushfinConfig) -> dict[str, Any]:
     pactl = shutil.which("pactl")
     wl_copy_available = is_wl_copy_available()
     notify_send_available = is_notify_send_available()
+    paste_caps = probe_dictate_paste_capabilities()
 
     daemon_socket_reachable = False
     daemon_state: str | None = None
@@ -162,6 +169,12 @@ def run_doctor(config: HushfinConfig) -> dict[str, Any]:
         "clipboard": {
             "wl_copy_available": wl_copy_available,
             "notify_send_available": notify_send_available,
+        },
+        "dictate_paste": {
+            "dictate_auto_paste": config.dictate_auto_paste,
+            "atspi_available": bool(paste_caps["atspi_available"]),
+            "session_type": str(paste_caps["session_type"]),
+            "supported_backend": str(paste_caps["supported_backend"]),
         },
         "daemon": {
             "socket_reachable": daemon_socket_reachable,
@@ -223,6 +236,12 @@ def _print_doctor_human(report: dict[str, Any]) -> None:
     print(
         f"  Clipboard: wl-copy={clip['wl_copy_available']} "
         f"notify-send={clip['notify_send_available']}"
+    )
+    dp = report["dictate_paste"]
+    print(
+        f"  Dictate paste: dictate_auto_paste={dp['dictate_auto_paste']} "
+        f"atspi_available={dp['atspi_available']} "
+        f"backend={dp['supported_backend']} session={dp['session_type']}"
     )
     dmn = report["daemon"]
     print(
@@ -655,6 +674,7 @@ def _cmd_daemon(
     tts: TtsProvider
     orca_read: OrcaReadAdapter
     clipboard: ClipboardAdapter
+    paster: DictationPaster | None = None
     orca_bridge = OrcaVoiceBridge(
         enabled=config.orca_prompt_bridge,
         cli_path=config.orca_cli_path,
@@ -674,6 +694,7 @@ def _cmd_daemon(
             redactor=redactor,
             redact_dictation=config.redact_dictation,
         )
+        paster = DryRunDictationPaster()
     else:
         try:
             tts = _build_tts_provider(
@@ -701,6 +722,8 @@ def _cmd_daemon(
             redact_dictation=config.redact_dictation,
             desktop_notifications=config.desktop_notifications,
         )
+        if config.dictate_auto_paste:
+            paster = AtspiDictationPaster(redactor=redactor)
 
     sock_path = socket_override if socket_override is not None else config.control_socket_path
     daemon = HushfinDaemon(
@@ -712,12 +735,14 @@ def _cmd_daemon(
         orca_read=orca_read,
         orca_bridge=orca_bridge,
         clipboard=clipboard,
+        paster=paster,
         socket_path=sock_path,
         language=active_lang,
         keep_audio=config.keep_audio,
         max_capture_seconds=config.max_capture_seconds,
         audio_cues=config.audio_cues,
         audit_dictation_text=config.audit_dictation_text,
+        dictate_auto_paste=config.dictate_auto_paste,
         orca_prompt_bridge=config.orca_prompt_bridge,
         duck_other_apps=config.duck_other_apps and not dry_run,
         duck_level_percent=config.duck_level_percent,

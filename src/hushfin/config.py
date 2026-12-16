@@ -98,6 +98,7 @@ class HushfinConfig:
     redact_dictation: bool = True
     audit_dictation_text: bool = False
     desktop_notifications: bool = False
+    dictate_auto_paste: bool = False
     duck_other_apps: bool = False
     duck_level_percent: int = DEFAULT_DUCK_LEVEL_PERCENT
     tts_provider: TtsProviderName = "auto"
@@ -139,6 +140,7 @@ class HushfinConfig:
         _as_bool(self.redact_dictation, "redact_dictation")
         _as_bool(self.audit_dictation_text, "audit_dictation_text")
         _as_bool(self.desktop_notifications, "desktop_notifications")
+        _as_bool(self.dictate_auto_paste, "dictate_auto_paste")
         _as_bool(self.duck_other_apps, "duck_other_apps")
         _as_int_in_range(
             self.duck_level_percent,
@@ -310,6 +312,11 @@ def load_config(
         if "desktop_notifications" in section
         else False
     )
+    dictate_auto_paste = (
+        _as_bool(section["dictate_auto_paste"], "dictate_auto_paste")
+        if "dictate_auto_paste" in section
+        else False
+    )
 
     duck_other_apps = (
         _as_bool(section["duck_other_apps"], "duck_other_apps")
@@ -376,6 +383,7 @@ def load_config(
         redact_dictation=redact_dictation,
         audit_dictation_text=audit_dictation_text,
         desktop_notifications=desktop_notifications,
+        dictate_auto_paste=dictate_auto_paste,
         duck_other_apps=duck_other_apps,
         duck_level_percent=duck_level_percent,
         tts_provider=tts_provider,

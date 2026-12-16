@@ -123,6 +123,8 @@ sh -c '/path/to/hushfin-ctl toggle dictate || notify-send --app-name=Hushfin Hus
 ```
 
 > **Dictation & Clipboard Safety:** Dictation mode pipes UTF-8 text strictly to `wl-copy` via `stdin` (never via CLI `argv` or a shell) and applies `mcp-cordon` secret redaction by default (`redact_dictation = true`). Install `wl-clipboard` for `wl-copy`. By default, dictation audit events record only metadata (`copied`, `redacted`, `char_count`, `notified`) and omit dictated text (`audit_dictation_text = false`); set `audit_dictation_text = true` only if you explicitly want redacted dictation transcripts in the local `0600` audit log. Desktop notifications (`notify-send --app-name=Hushfin`) are opt-in (`desktop_notifications = false` by default) and always pass only a short, redacted summary.
+>
+> **Opt-In Focus-Pinned Chat Paste (`dictate_auto_paste`):** Set `dictate_auto_paste = true` in `~/.config/hushfin/config.toml` to attempt a single verified paste into the focused editable chat composer right after `wl-copy` succeeds (default `false` preserves clipboard-only workflows). Hushfin pins the focused editable chat target via AT-SPI when dictation finishes (prioritizing the focused Orca Chat composer), rejects terminals (including embedded xterm panes), password managers/fields, code editors, and non-chat controls fail-closed, re-verifies that the exact same target is still active and focused once text is ready, respects cursor/selection replacement semantics, and never sends `Enter` or invokes send actions. If focus changed, the turn was cancelled, clipboard copy failed, or the target does not expose AT-SPI `EditableText` on Wayland (notably Chromium/Electron `contenteditable` ProseMirror composers such as `orca-ide` without an authorized Wayland input integration), Hushfin never synthesizes generic keystrokes into another app: it leaves the sanitized dictation in the clipboard for `Ctrl+V` and records metadata-only paste status (`last_dictate_paste` in `STATUS` and `paste_*` fields in `daemon_dictate` audit events without logging transcript text).
 
 #### Configuration & Opt-In Orca NEXUS Voice Prompt Bridge (`~/.config/hushfin/config.toml`)
 
@@ -141,6 +143,7 @@ audio_cues = true                # Pure-stdlib 24 kHz audio state chimes
 redact_dictation = true          # Redact secrets via mcp-cordon before wl-copy
 audit_dictation_text = false     # Privacy default: log dictation metadata only (no text)
 desktop_notifications = false    # Opt-in best-effort notify-send on dictation copy
+dictate_auto_paste = false       # Opt-in: focus-pinned paste into chat composer after wl-copy
 duck_other_apps = false          # Opt-in: lower other apps' playback while a toggle key is active
 duck_level_percent = 15          # Integer 0 .. 90 (0 = silent but not muted)
 ```
