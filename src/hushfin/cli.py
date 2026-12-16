@@ -10,6 +10,7 @@ import shutil
 import sys
 import threading
 import time
+import tomllib
 from collections.abc import Iterator, Sequence
 from dataclasses import asdict
 from pathlib import Path
@@ -223,8 +224,13 @@ def _build_tts_provider(
     effective_voice = tts_voice if tts_voice is not None else config.tts_voice
 
     if effective_provider == "kartoffel":
+        cleaned_voice = effective_voice.strip()
+        if not cleaned_voice:
+            raise ValueError(
+                "TTS provider 'kartoffel' requires a non-empty --tts-voice or `tts_voice`."
+            )
         return KartoffelTinyVocaTts(
-            voice=effective_voice,
+            voice=cleaned_voice,
             model_dir=config.kartoffel_model_dir,
         )
     if effective_provider == "piper":
@@ -281,6 +287,12 @@ def build_parser() -> argparse.ArgumentParser:
         choices=("en", "de", "auto"),
         default=None,
         help="Language override for status phrasing (en, de, or auto).",
+    )
+    p_status.add_argument(
+        "--tts-model",
+        type=Path,
+        default=None,
+        help="Optional Piper ONNX voice model path; defaults to SynthToneTts if omitted.",
     )
     p_status.add_argument(
         "--tts-provider",
@@ -380,6 +392,7 @@ def _cmd_status(
     speak: bool,
     as_json: bool,
     lang: LanguageCode | None = None,
+    tts_model: Path | None = None,
     tts_provider: str | None = None,
     tts_voice: str | None = None,
 ) -> int:
@@ -411,6 +424,7 @@ def _cmd_status(
             tts = _build_tts_provider(
                 config,
                 tts_provider=tts_provider,
+                tts_model=tts_model,
                 tts_voice=tts_voice,
             )
             audio = PipeWireAudioIO(
@@ -419,7 +433,7 @@ def _cmd_status(
                 keep_audio=config.keep_audio,
             )
             audio.play_stream(tts.synthesize_stream(snapshot.speech_summary))
-        except (ValueError, ImportError, FileNotFoundError, PipeWireError) as exc:
+        except (ValueError, ImportError, OSError, PipeWireError) as exc:
             speak_error = str(exc)
 
     if as_json:
@@ -470,7 +484,7 @@ def _cmd_listen(
                 tts_model=tts_model,
                 tts_voice=tts_voice,
             )
-        except (ValueError, ImportError, FileNotFoundError) as exc:
+        except (ValueError, ImportError, OSError) as exc:
             print(f"error: {exc}", file=sys.stderr)
             return 1
         audio = PipeWireAudioIO(
@@ -505,7 +519,7 @@ def _cmd_listen(
                 language=active_lang,
                 orca_read=orca,
             )
-    except (ValueError, ImportError, FileNotFoundError, PipeWireError) as exc:
+    except (ValueError, ImportError, OSError, PipeWireError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
     return 0
@@ -550,7 +564,11 @@ def _cmd_bench(
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    config = load_config(args.config)
+    try:
+        config = load_config(args.config)
+    except (ValueError, OSError, tomllib.TOMLDecodeError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
 
     if args.subcommand == "doctor":
         return _cmd_doctor(config, as_json=args.as_json)
@@ -560,6 +578,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             speak=args.speak,
             as_json=args.as_json,
             lang=args.lang,
+            tts_model=args.tts_model,
             tts_provider=args.tts_provider,
             tts_voice=args.tts_voice,
         )

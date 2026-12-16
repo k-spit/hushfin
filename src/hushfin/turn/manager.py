@@ -376,8 +376,10 @@ class TurnManager:
                 "working",
                 "wartet",
                 "warten",
+                "aufgabe",
                 "aufgaben",
                 "arbeitet",
+                "arbeiten",
                 "offen",
             )
         ):

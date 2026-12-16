@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, cast
 
-from hushfin.interfaces import LanguageCode
+from hushfin.interfaces import DEFAULT_KARTOFFEL_VOICE, LanguageCode
 
 DEFAULT_INPUT_NODE_PATTERN = "Logitech_H570e"
 DEFAULT_OUTPUT_NODE_PATTERN = "Logitech_H570e"
@@ -83,7 +83,7 @@ class HushfinConfig:
     orca_bot_name: str = DEFAULT_BOT_NAME
     tts_provider: TtsProviderName = "auto"
     tts_model_path: Path | None = None
-    tts_voice: str = "m10"
+    tts_voice: str = DEFAULT_KARTOFFEL_VOICE
     kartoffel_model_dir: Path | None = None
     audit_dir: Path = field(default_factory=default_audit_dir)
     control_socket_path: Path = field(default_factory=default_control_socket_path)
@@ -182,7 +182,7 @@ def load_config(
     tts_voice = (
         _as_non_empty_str(section["tts_voice"], "tts_voice")
         if "tts_voice" in section
-        else "m10"
+        else DEFAULT_KARTOFFEL_VOICE
     )
 
     kartoffel_model_dir: Path | None = None

@@ -409,17 +409,26 @@ def test_config_xdg_and_toml_loading(tmp_path: Path) -> None:
 def test_turn_manager_german_triggers_responses_and_status_shortcut() -> None:
     audio = _SpyAudioIO()
     orca = _SpyOrcaReadOnly()
-    stt = MockStt(("Was wartet gerade auf mich?", "", "Bitte notiere das"))
+    stt = MockStt(
+        (
+            "Was wartet gerade auf mich?",
+            "Welche Aufgabe gibt es?",
+            "Wie viele Worker arbeiten gerade?",
+            "",
+            "Bitte notiere das",
+        )
+    )
     tts = MockTts(chunks_per_utterance=1)
     manager = TurnManager(audio=audio, stt=stt, tts=tts, orca_read=orca, language="de")
 
     stop_ev = threading.Event()
     stop_ev.set()
 
-    res_status = manager.run_ptt_turn(stop_capture_event=stop_ev, language="de")
-    assert orca.status_calls == 1
-    assert orca.last_language == "de"
-    assert res_status.response_text == "NEXUS hat 1 Element, das auf deine Rückmeldung wartet."
+    for expected_calls in (1, 2, 3):
+        res_status = manager.run_ptt_turn(stop_capture_event=stop_ev, language="de")
+        assert orca.status_calls == expected_calls
+        assert orca.last_language == "de"
+        assert res_status.response_text == "NEXUS hat 1 Element, das auf deine Rückmeldung wartet."
 
     res_empty = manager.run_ptt_turn(stop_capture_event=stop_ev, language="de")
     assert res_empty.response_text == "Keine Sprache erkannt."
@@ -438,6 +447,6 @@ def test_turn_manager_german_triggers_responses_and_status_shortcut() -> None:
         input_stream=io.StringIO("s\n"),
         output_stream=out_stream,
     )
-    assert orca.status_calls == 2
+    assert orca.status_calls == 4
     assert orca.last_language == "de"
     assert "NEXUS hat 1 Element, das auf deine Rückmeldung wartet." in out_stream.getvalue()

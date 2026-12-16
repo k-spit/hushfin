@@ -4,8 +4,13 @@ from __future__ import annotations
 
 import importlib
 import importlib.util
+import math
+import os
+import struct
+import sys
 import threading
 import types
+import warnings
 from pathlib import Path
 from typing import Any
 
@@ -14,7 +19,12 @@ import pytest
 from hushfin.interfaces import TtsProvider
 from hushfin.voice import KartoffelTinyVocaTts as ExportedKartoffelTts
 from hushfin.voice import is_kartoffel_tts_available as exported_is_kartoffel_available
-from hushfin.voice.stt import MockStt, OnnxAsrStt, resolve_stt_model_name
+from hushfin.voice.stt import (
+    MockStt,
+    OnnxAsrStt,
+    is_local_stt_available,
+    resolve_stt_model_name,
+)
 from hushfin.voice.tts import (
     DEFAULT_KARTOFFEL_VOICE,
     KARTOFFEL_ALLOW_PATTERNS,
@@ -59,6 +69,18 @@ def test_onnx_asr_model_aliases_and_missing_dependency_error(
     assert resolve_stt_model_name("canary:180m-flash") == "nemo-canary-1b-v2"
     assert resolve_stt_model_name("auto", "de") == "nemo-canary-1b-v2"
     assert resolve_stt_model_name("auto", "en") == "nemo-parakeet-tdt-0.6b-v3"
+
+    # NB-5: is_local_stt_available checks onnx_asr, onnxruntime, huggingface_hub, and numpy.
+    monkeypatch.setattr(importlib.util, "find_spec", lambda _name: object())
+    assert is_local_stt_available() is True
+
+    for missing_mod in ("onnx_asr", "onnxruntime", "huggingface_hub", "numpy"):
+        monkeypatch.setattr(
+            importlib.util,
+            "find_spec",
+            lambda name, _m=missing_mod: None if name == _m else object(),
+        )
+        assert is_local_stt_available() is False
 
     # Construction must stay lazy and never import onnx_asr eagerly.
     stt = OnnxAsrStt(model="parakeet:v3")
@@ -279,6 +301,8 @@ def _write_fake_kartoffel_snapshot(
     snapshot_dir: Path,
     *,
     via_blob_symlink: bool = False,
+    import_delay_s: float = 0.0,
+    custom_wav_expr: str | None = None,
 ) -> Path:
     snapshot_dir.mkdir(parents=True, exist_ok=True)
     src_dir = snapshot_dir / "src" / "tiny_voca"
@@ -286,17 +310,24 @@ def _write_fake_kartoffel_snapshot(
     (src_dir / "__init__.py").write_text("", encoding="utf-8")
     (src_dir / "marker.py").write_text("VALUE = 'from-snapshot-src'\n", encoding="utf-8")
 
-    script_body = """
+    delay_line = f"import time; time.sleep({import_delay_s!r})" if import_delay_s > 0.0 else ""
+    wav_expr = (
+        custom_wav_expr
+        if custom_wav_expr is not None
+        else "[-0.5 + (i / 1200.0) for i in range(1200)]"
+    )
+    script_body = f"""
 from pathlib import Path
 import sys
 
 _HERE = Path(__file__).parent
 _SRC = _HERE / "src"
-assert _SRC.is_dir(), f"Expected symlink-relative src dir at {_SRC}"
+assert _SRC.is_dir(), f"Expected symlink-relative src dir at {{_SRC}}"
 if str(_SRC) not in sys.path:
     sys.path.insert(0, str(_SRC))
 
 from tiny_voca.marker import VALUE as _MARKER_VALUE
+{delay_line}
 
 
 class NothingToPronounce(ValueError):
@@ -306,6 +337,12 @@ class NothingToPronounce(ValueError):
 class _FakeWav:
     def __init__(self, values: list[float]) -> None:
         self.values = values
+
+    def __len__(self) -> int:
+        return len(self.values)
+
+    def __getitem__(self, index: int) -> float:
+        return self.values[index]
 
     def fill(self, value: float) -> None:
         self.values = [value for _ in self.values]
@@ -322,28 +359,29 @@ class KartoffelTinyVoca:
 
     @classmethod
     def from_pretrained(cls, repo_or_dir: str, device: str = "cpu", frontend: str | None = None):
-        cls.last_from_pretrained_kwargs = {
+        cls.last_from_pretrained_kwargs = {{
             "repo_or_dir": repo_or_dir,
             "device": device,
             "frontend": frontend,
-        }
+        }}
         return cls()
 
     def synthesize(self, text: str, voice: str = "m10", seed: int = 1234):
         if text.strip() in ("...", "!!!", "?"):
             raise NothingToPronounce("nothing to pronounce")
         # 50 ms at 24 kHz = 1200 samples -> 3 chunks of 20 ms (480, 480, 240 samples).
-        wav = _FakeWav([-0.5 + (i / 1200.0) for i in range(1200)])
+        wav = _FakeWav({wav_expr})
         self.__class__.last_waveforms.append(wav)
         return wav
 """
     script_path = snapshot_dir / "kartoffel_tinyvoca.py"
     if via_blob_symlink:
-        blobs_dir = snapshot_dir.parent / "blobs"
+        blobs_dir = snapshot_dir.parent.parent / "blobs"
         blobs_dir.mkdir(parents=True, exist_ok=True)
         blob_file = blobs_dir / "deadbeef"
         blob_file.write_text(script_body, encoding="utf-8")
-        script_path.symlink_to(blob_file)
+        rel_target = os.path.relpath(blob_file, snapshot_dir)
+        script_path.symlink_to(rel_target)
     else:
         script_path.write_text(script_body, encoding="utf-8")
     return snapshot_dir
@@ -434,6 +472,22 @@ def test_kartoffel_tts_streaming_cancel_nothing_to_pronounce_and_symlink_layout(
             return _FakeNpArray([float(v) for v in vals])
 
         @staticmethod
+        def nan_to_num(
+            arr: _FakeNpArray,
+            *,
+            nan: float = 0.0,
+            posinf: float = 1.0,
+            neginf: float = -1.0,
+        ) -> _FakeNpArray:
+            cleaned = [
+                nan
+                if math.isnan(v)
+                else (posinf if math.isinf(v) and v > 0 else (neginf if math.isinf(v) else v))
+                for v in arr.values
+            ]
+            return _FakeNpArray(cleaned)
+
+        @staticmethod
         def clip(arr: _FakeNpArray, lo: float, hi: float) -> _FakeNpArray:
             return _FakeNpArray([max(lo, min(hi, v)) for v in arr.values])
 
@@ -470,8 +524,11 @@ def test_kartoffel_tts_streaming_cancel_nothing_to_pronounce_and_symlink_layout(
 
     monkeypatch.setattr(importlib, "import_module", _mock_import)
 
+    orig_sys_path_0 = sys.path[0]
     tts = KartoffelTinyVocaTts()
     assert tts.voices == ("m10", "f01", "f02")
+    assert sys.path[0] == orig_sys_path_0
+    assert str(snapshot_dir / "src") not in sys.path
     assert len(download_calls) == 1
     assert download_calls[0]["repo_id"] == KARTOFFEL_REPO_ID
     assert download_calls[0]["revision"] == KARTOFFEL_REVISION
@@ -517,3 +574,232 @@ def test_kartoffel_tts_streaming_cancel_nothing_to_pronounce_and_symlink_layout(
     with pytest.raises(ValueError, match=r"Invalid Kartoffel voice 'invalid_voice_99'.*m10"):
         list(bad_tts.synthesize_stream("Hallo."))
     assert DEFAULT_KARTOFFEL_VOICE == "m10"
+
+
+def _patch_fake_kartoffel_deps(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    numpy_mod: Any,
+) -> None:
+    fake_hf_hub = types.SimpleNamespace(snapshot_download=lambda **_kwargs: "")
+    fake_torch = types.SimpleNamespace()
+    fake_safetensors = types.SimpleNamespace()
+    real_import = importlib.import_module
+
+    def _mock_import(name: str, package: str | None = None) -> Any:
+        if name == "huggingface_hub":
+            return fake_hf_hub
+        if name == "torch":
+            return fake_torch
+        if name == "safetensors":
+            return fake_safetensors
+        if name == "numpy":
+            return numpy_mod
+        return real_import(name, package)
+
+    monkeypatch.setattr(importlib, "import_module", _mock_import)
+
+
+def test_kartoffel_tts_symlink_containment_rejects_escapes(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    # B-1: Reject absolute, relative, and symlinked-blobs escaping symlinks before execution.
+    outside_dir = tmp_path / "outside"
+    outside_dir.mkdir(parents=True)
+    executed_flag = outside_dir / "executed.flag"
+    evil_script = outside_dir / "evil_payload.py"
+    evil_script.write_text(
+        f"from pathlib import Path\nPath({str(executed_flag)!r}).write_text('pwned')\n",
+        encoding="utf-8",
+    )
+
+    _patch_fake_kartoffel_deps(monkeypatch, numpy_mod=types.SimpleNamespace())
+
+    # 1. Absolute symlink outside snapshot directory.
+    model_abs = tmp_path / "model_abs"
+    model_abs.mkdir()
+    (model_abs / "kartoffel_tinyvoca.py").symlink_to(evil_script)
+    with pytest.raises(ValueError, match="escapes snapshot directory"):
+        KartoffelTinyVocaTts(model_dir=model_abs)._ensure_loaded()
+    assert not executed_flag.exists()
+
+    # 2. Relative symlink outside snapshot directory.
+    model_rel = tmp_path / "nested" / "model_rel"
+    model_rel.mkdir(parents=True)
+    (model_rel / "kartoffel_tinyvoca.py").symlink_to("../../outside/evil_payload.py")
+    with pytest.raises(ValueError, match="escapes snapshot directory"):
+        KartoffelTinyVocaTts(model_dir=model_rel)._ensure_loaded()
+    assert not executed_flag.exists()
+
+    # 3. Spoofed Hugging Face layout where sibling `blobs` itself is a symlink to outside.
+    spoof_hub = tmp_path / "spoof_hub"
+    spoof_snap = spoof_hub / "snapshots" / "rev1"
+    spoof_snap.mkdir(parents=True)
+    (spoof_hub / "blobs").symlink_to(outside_dir)
+    (spoof_snap / "kartoffel_tinyvoca.py").symlink_to("../../blobs/evil_payload.py")
+    with pytest.raises(ValueError, match="escapes snapshot directory"):
+        KartoffelTinyVocaTts(model_dir=spoof_snap)._ensure_loaded()
+    assert not executed_flag.exists()
+
+
+def test_kartoffel_tts_concurrent_load_race_and_sys_path_restoration(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    # NB-1 & NB-6: Concurrent multi-instance loads serialize cleanly and restore sys.path[0].
+    snapshot_dir = _write_fake_kartoffel_snapshot(
+        tmp_path / "race_hub" / "snapshots" / "rev_race",
+        via_blob_symlink=True,
+        import_delay_s=0.12,
+    )
+    _patch_fake_kartoffel_deps(monkeypatch, numpy_mod=types.SimpleNamespace())
+
+    orig_sys_path = list(sys.path)
+    results: list[tuple[str, ...]] = []
+    errors: list[BaseException] = []
+    started = threading.Event()
+
+    def _worker(stagger_s: float) -> None:
+        if stagger_s > 0.0:
+            started.wait(timeout=1.0)
+            threading.Event().wait(stagger_s)
+        else:
+            started.set()
+        try:
+            tts = KartoffelTinyVocaTts(model_dir=snapshot_dir)
+            results.append(tts.voices)
+        except BaseException as exc:  # pragma: no cover - regression guard
+            errors.append(exc)
+
+    t1 = threading.Thread(target=_worker, args=(0.0,))
+    t2 = threading.Thread(target=_worker, args=(0.02,))
+    t1.start()
+    t2.start()
+    t1.join(timeout=5.0)
+    t2.join(timeout=5.0)
+
+    assert not t1.is_alive() and not t2.is_alive()
+    assert errors == []
+    assert results == [("m10", "f01", "f02"), ("m10", "f01", "f02")]
+    assert sys.path == orig_sys_path
+    assert str(snapshot_dir / "src") not in sys.path
+
+
+def test_kartoffel_tts_nan_and_inf_sanitization_without_runtime_warning(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    # NB-2: NaN/Inf samples are sanitized to finite clamped PCM with zero RuntimeWarning.
+    snapshot_dir = _write_fake_kartoffel_snapshot(
+        tmp_path / "nan_snapshot",
+        custom_wav_expr='[0.0, float("nan"), float("inf"), float("-inf"), 0.5, -0.5, 2.0, -2.0]',
+    )
+
+    try:
+        import numpy as numpy_mod  # type: ignore[import-not-found]
+    except ImportError:
+        class _FallbackArray:
+            def __init__(self, values: list[float]) -> None:
+                self.values = values
+
+            def __imul__(self, factor: float) -> _FallbackArray:
+                self.values = [v * factor for v in self.values]
+                return self
+
+            def astype(self, _dtype: Any) -> _FallbackArray:
+                out: list[float] = []
+                for v in self.values:
+                    if math.isnan(v) or math.isinf(v):
+                        warnings.warn(
+                            "invalid value encountered in cast",
+                            RuntimeWarning,
+                            stacklevel=2,
+                        )
+                        out.append(0.0)
+                    else:
+                        out.append(float(int(v)))
+                return _FallbackArray(out)
+
+            def tobytes(self) -> bytes:
+                return struct.pack(f"<{len(self.values)}h", *(int(v) for v in self.values))
+
+            def fill(self, value: float) -> None:
+                self.values = [value for _ in self.values]
+
+        class _FallbackNumpy:
+            float32 = "float32"
+
+            @staticmethod
+            def asarray(obj: Any, dtype: Any = None) -> _FallbackArray:
+                del dtype
+                vals = list(obj.values) if hasattr(obj, "values") else list(obj)
+                return _FallbackArray([float(v) for v in vals])
+
+            @staticmethod
+            def nan_to_num(
+                arr: _FallbackArray,
+                *,
+                nan: float = 0.0,
+                posinf: float = 1.0,
+                neginf: float = -1.0,
+            ) -> _FallbackArray:
+                cleaned = [
+                    nan
+                    if math.isnan(v)
+                    else (posinf if math.isinf(v) and v > 0 else (neginf if math.isinf(v) else v))
+                    for v in arr.values
+                ]
+                return _FallbackArray(cleaned)
+
+            @staticmethod
+            def clip(arr: _FallbackArray, lo: float, hi: float) -> _FallbackArray:
+                return _FallbackArray([max(lo, min(hi, v)) for v in arr.values])
+
+        numpy_mod = _FallbackNumpy
+
+    _patch_fake_kartoffel_deps(monkeypatch, numpy_mod=numpy_mod)
+
+    tts = KartoffelTinyVocaTts(model_dir=snapshot_dir)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        chunks = list(tts.synthesize_stream("Test."))
+
+    runtime_warnings = [w for w in caught if issubclass(w.category, RuntimeWarning)]
+    assert runtime_warnings == []
+    pcm = b"".join(chunk.data for chunk in chunks)
+    samples = struct.unpack(f"<{len(pcm) // 2}h", pcm)
+    assert samples == (0, 0, 32767, -32767, 16383, -16383, 32767, -32767)
+
+
+def test_pre_set_cancel_event_skips_model_load_for_kartoffel_and_piper(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    # NB-4: Pre-set cancel_event returns 0 chunks immediately without loading models.
+    cancel_ev = threading.Event()
+    cancel_ev.set()
+
+    kartoffel_loaded = False
+    kartoffel = KartoffelTinyVocaTts(model_dir=tmp_path / "nonexistent")
+
+    def _fail_kartoffel_load() -> tuple[Any, Any]:
+        nonlocal kartoffel_loaded
+        kartoffel_loaded = True
+        raise AssertionError("Kartoffel _ensure_loaded must not be called when cancelled")
+
+    monkeypatch.setattr(kartoffel, "_ensure_loaded", _fail_kartoffel_load)
+    assert list(kartoffel.synthesize_stream("Hallo Welt.", cancel_event=cancel_ev)) == []
+    assert kartoffel_loaded is False
+
+    piper_loaded = False
+    piper = LocalOnnxTts(model_path=tmp_path / "nonexistent.onnx")
+
+    def _fail_piper_load() -> Any:
+        nonlocal piper_loaded
+        piper_loaded = True
+        raise AssertionError("Piper _ensure_loaded must not be called when cancelled")
+
+    monkeypatch.setattr(piper, "_ensure_loaded", _fail_piper_load)
+    assert list(piper.synthesize_stream("Hello world.", cancel_event=cancel_ev)) == []
+    assert piper_loaded is False

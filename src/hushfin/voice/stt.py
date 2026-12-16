@@ -20,10 +20,10 @@ STT_MODEL_ALIASES: dict[str, str] = {
 
 
 def is_local_stt_available() -> bool:
-    """Return True if optional `[local-stt]` packages (`onnx_asr`, `numpy`) are importable."""
-    return (
-        importlib.util.find_spec("onnx_asr") is not None
-        and importlib.util.find_spec("numpy") is not None
+    """Return True if optional `[local-stt]` packages are importable."""
+    return all(
+        importlib.util.find_spec(mod) is not None
+        for mod in ("onnx_asr", "onnxruntime", "huggingface_hub", "numpy")
     )
 
 

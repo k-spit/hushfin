@@ -11,9 +11,10 @@ from pathlib import Path
 import pytest
 
 from hushfin import __version__
-from hushfin.cli import _build_tts_provider, build_parser
+from hushfin.cli import _build_tts_provider, _cmd_status, build_parser
 from hushfin.config import HushfinConfig
 from hushfin.control.socket import ControlSocketServer
+from hushfin.interfaces import LanguageCode, OrcaStatusSnapshot
 from hushfin.security.redaction import is_mcp_cordon_available
 from hushfin.voice.tts import KartoffelTinyVocaTts, LocalOnnxTts, SynthToneTts
 
@@ -163,10 +164,14 @@ def test_cli_build_tts_provider_and_parser_flags(tmp_path: Path) -> None:
     assert isinstance(_build_tts_provider(cfg), SynthToneTts)
     assert isinstance(_build_tts_provider(cfg, tts_provider="synth"), SynthToneTts)
 
-    kartoffel = _build_tts_provider(cfg, tts_provider="kartoffel", tts_voice="f03")
+    kartoffel = _build_tts_provider(cfg, tts_provider="kartoffel", tts_voice=" f03 ")
     assert isinstance(kartoffel, KartoffelTinyVocaTts)
     assert kartoffel.name == "kartoffel-tinyvoca"
     assert kartoffel._voice == "f03"
+
+    # NIT-2: Empty or whitespace-only --tts-voice fails fast before model load.
+    with pytest.raises(ValueError, match="kartoffel"):
+        _build_tts_provider(cfg, tts_provider="kartoffel", tts_voice="   ")
 
     model_file = tmp_path / "voice.onnx"
     piper = _build_tts_provider(cfg, tts_provider="piper", tts_model=model_file)
@@ -180,12 +185,24 @@ def test_cli_build_tts_provider_and_parser_flags(tmp_path: Path) -> None:
 
     parser = build_parser()
     status_args = parser.parse_args(
-        ["status", "--speak", "--lang", "de", "--tts-provider", "kartoffel", "--tts-voice", "m10"]
+        [
+            "status",
+            "--speak",
+            "--lang",
+            "de",
+            "--tts-provider",
+            "kartoffel",
+            "--tts-voice",
+            "m10",
+            "--tts-model",
+            str(model_file),
+        ]
     )
     assert status_args.speak is True
     assert status_args.lang == "de"
     assert status_args.tts_provider == "kartoffel"
     assert status_args.tts_voice == "m10"
+    assert status_args.tts_model == model_file
 
     listen_args = parser.parse_args(
         [
@@ -217,3 +234,87 @@ def test_cli_listen_piper_without_model_fails_cleanly(tmp_path: Path) -> None:
     assert proc.returncode == 1
     assert "error:" in proc.stderr
     assert "piper" in proc.stderr
+
+
+def test_cli_status_forwards_tts_model_and_catches_oserror(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # NB-3 & NIT-3: `_cmd_status` forwards `tts_model` and cleanly handles OSError subclasses.
+    import hushfin.cli as cli_mod
+
+    class _FakeOrca:
+        def __init__(self, **_kwargs: object) -> None:
+            pass
+
+        def fetch_status_snapshot(self, *, language: LanguageCode = "en") -> OrcaStatusSnapshot:
+            del language
+            return OrcaStatusSnapshot(
+                ok=True,
+                bot_name="NEXUS",
+                home_chat_present=True,
+                open_item_count=0,
+                waiting_item_count=0,
+                in_progress_item_count=0,
+                speech_summary="NEXUS has no open items.",
+            )
+
+    seen_models: list[Path | None] = []
+
+    def _spy_build_tts(
+        config: HushfinConfig,
+        *,
+        tts_provider: str | None = None,
+        tts_model: Path | None = None,
+        tts_voice: str | None = None,
+    ) -> SynthToneTts:
+        del config, tts_provider, tts_voice
+        seen_models.append(tts_model)
+        raise PermissionError("offline cache permission denied")
+
+    monkeypatch.setattr(cli_mod, "OrcaCliReadAdapter", _FakeOrca)
+    monkeypatch.setattr(cli_mod, "_build_tts_provider", _spy_build_tts)
+
+    model_file = tmp_path / "voice.onnx"
+    cfg = HushfinConfig(audit_dir=tmp_path / "audit")
+    rc = _cmd_status(
+        cfg,
+        speak=True,
+        as_json=False,
+        tts_provider="piper",
+        tts_model=model_file,
+    )
+    captured = capsys.readouterr()
+    assert rc == 1
+    assert seen_models == [model_file]
+    assert "error: offline cache permission denied" in captured.err
+
+
+def test_cli_invalid_or_malformed_config_returns_1_without_traceback(tmp_path: Path) -> None:
+    # NIT-1: Invalid config values and malformed TOML exit cleanly with rc=1 and no Traceback.
+    bad_value_cfg = tmp_path / "bad_value.toml"
+    bad_value_cfg.write_text('tts_provider = "bogus"\n', encoding="utf-8")
+    proc_bad = subprocess.run(
+        [sys.executable, "-m", "hushfin", "--config", str(bad_value_cfg), "doctor", "--json"],
+        capture_output=True,
+        text=True,
+        env=_isolated_env(tmp_path),
+        check=False,
+    )
+    assert proc_bad.returncode == 1
+    assert "error:" in proc_bad.stderr
+    assert "Traceback" not in proc_bad.stderr
+
+    malformed_cfg = tmp_path / "malformed.toml"
+    malformed_cfg.write_text("[broken\n", encoding="utf-8")
+    proc_toml = subprocess.run(
+        [sys.executable, "-m", "hushfin", "--config", str(malformed_cfg), "doctor", "--json"],
+        capture_output=True,
+        text=True,
+        env=_isolated_env(tmp_path),
+        check=False,
+    )
+    assert proc_toml.returncode == 1
+    assert "error:" in proc_toml.stderr
+    assert "Traceback" not in proc_toml.stderr

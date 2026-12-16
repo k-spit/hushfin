@@ -15,13 +15,16 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
+from hushfin.interfaces import (
+    DEFAULT_KARTOFFEL_VOICE as DEFAULT_KARTOFFEL_VOICE,
+)
 from hushfin.interfaces import PcmChunk
 
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
+_KARTOFFEL_IMPORT_LOCK = threading.Lock()
 
 KARTOFFEL_REPO_ID = "SebastianBodza/Kartoffel-TinyVoca-v0.1"
 KARTOFFEL_REVISION = "a7ba7dc2417b00ec6d0aea0f24835e9b35635ef9"
-DEFAULT_KARTOFFEL_VOICE = "m10"
 KARTOFFEL_ALLOW_PATTERNS: tuple[str, ...] = (
     "config.json",
     "model.safetensors",
@@ -122,6 +125,8 @@ class LocalOnnxTts:
         sentences = split_sentences(text)
         if not sentences:
             return
+        if cancel_event is not None and cancel_event.is_set():
+            return
         voice = self._ensure_loaded()
         for sentence in sentences:
             if cancel_event is not None and cancel_event.is_set():
@@ -161,7 +166,13 @@ class LocalOnnxTts:
 
 
 class KartoffelTinyVocaTts:
-    """CPU-only 24 kHz German TTS provider backed by `SebastianBodza/Kartoffel-TinyVoca-v0.1`."""
+    """CPU-only 24 kHz German TTS provider backed by `SebastianBodza/Kartoffel-TinyVoca-v0.1`.
+
+    Note: Upstream `kartoffel_tinyvoca.py` imports its bundled `tiny_voca` and `dizione`
+    packages into process-global `sys.modules`. Switching `model_dir` to a different
+    snapshot within the same Python process reuses those already-imported packages
+    (single-snapshot-per-process behavior).
+    """
 
     def __init__(
         self,
@@ -232,34 +243,66 @@ class KartoffelTinyVocaTts:
             else:
                 snapshot_dir = Path(self._model_dir).expanduser()
 
-            # Preserve symlink path lexically without calling .resolve() so Hugging Face
-            # snapshot symlinks keep `Path(__file__).parent / "src"` intact.
+            # Keep lexical `root_dir` and `script_path` for `spec_from_file_location` so
+            # Hugging Face snapshot symlinks keep `Path(__file__).parent / "src"` intact,
+            # while validating resolved symlink targets against strict containment rules.
             root_dir = Path(os.path.abspath(os.fspath(snapshot_dir)))
-            if not root_dir.is_dir():
+            try:
+                resolved_root = root_dir.resolve(strict=True)
+            except FileNotFoundError as exc:
+                raise FileNotFoundError(f"Kartoffel model directory not found: {root_dir}") from exc
+            if not resolved_root.is_dir():
                 raise FileNotFoundError(f"Kartoffel model directory not found: {root_dir}")
 
-            script_path = Path(os.path.abspath(os.fspath(root_dir / "kartoffel_tinyvoca.py")))
-            if not script_path.is_relative_to(root_dir):
+            script_path = root_dir / "kartoffel_tinyvoca.py"
+            try:
+                resolved_script = script_path.resolve(strict=True)
+            except FileNotFoundError as exc:
+                raise FileNotFoundError(f"Kartoffel script not found: {script_path}") from exc
+            if not resolved_script.is_file():
+                raise ValueError(f"Kartoffel script path is not a regular file: {script_path}")
+
+            in_snapshot = resolved_script.is_relative_to(resolved_root)
+            in_hf_blobs = False
+            if not in_snapshot and resolved_root.parent.name == "snapshots":
+                blobs_dir = resolved_root.parent.parent / "blobs"
+                if (
+                    blobs_dir.exists()
+                    and not os.path.islink(blobs_dir)
+                    and blobs_dir.is_dir()
+                ):
+                    resolved_blobs = blobs_dir.resolve(strict=True)
+                    in_hf_blobs = resolved_script.is_relative_to(resolved_blobs)
+            if not (in_snapshot or in_hf_blobs):
                 raise ValueError(
-                    f"Kartoffel script path escapes snapshot directory: {script_path}"
+                    f"Kartoffel script symlink target escapes snapshot directory: "
+                    f"{script_path} -> {resolved_script}"
                 )
-            if not script_path.is_file():
-                raise FileNotFoundError(f"Kartoffel script not found: {script_path}")
 
             digest = hashlib.sha256(str(script_path).encode("utf-8")).hexdigest()[:16]
             mod_name = f"_hushfin_kartoffel_tinyvoca_{digest}"
-            module = sys.modules.get(mod_name)
-            if module is None:
-                spec = importlib.util.spec_from_file_location(mod_name, str(script_path))
-                if spec is None or spec.loader is None:
-                    raise ImportError(f"Unable to load Kartoffel module spec from {script_path}")
-                module = importlib.util.module_from_spec(spec)
-                sys.modules[mod_name] = module
-                try:
-                    spec.loader.exec_module(module)
-                except Exception:
-                    sys.modules.pop(mod_name, None)
-                    raise
+            with _KARTOFFEL_IMPORT_LOCK:
+                module = sys.modules.get(mod_name)
+                if module is None:
+                    spec = importlib.util.spec_from_file_location(mod_name, str(script_path))
+                    if spec is None or spec.loader is None:
+                        raise ImportError(
+                            f"Unable to load Kartoffel module spec from {script_path}"
+                        )
+                    module = importlib.util.module_from_spec(spec)
+                    sys.modules[mod_name] = module
+                    orig_sys_path = list(sys.path)
+                    try:
+                        spec.loader.exec_module(module)
+                        # Pre-import bundled `dizione` while the snapshot `src/` is on `sys.path`
+                        # so restoring `sys.path` below never breaks lazy phonemizer imports.
+                        if (root_dir / "src" / "dizione").is_dir() and "dizione" not in sys.modules:
+                            importlib.import_module("dizione")
+                    except Exception:
+                        sys.modules.pop(mod_name, None)
+                        raise
+                    finally:
+                        sys.path[:] = orig_sys_path
 
             model_cls = getattr(module, "KartoffelTinyVoca", None)
             if model_cls is None:
@@ -295,6 +338,8 @@ class KartoffelTinyVocaTts:
         sentences = split_sentences(text)
         if not sentences:
             return
+        if cancel_event is not None and cancel_event.is_set():
+            return
 
         model, np = self._ensure_loaded()
         sample_rate = self._sample_rate
@@ -312,12 +357,14 @@ class KartoffelTinyVocaTts:
                 raise
 
             wav_arr: Any | None = None
+            finite_wav: Any | None = None
             clipped: Any | None = None
             pcm_i16: Any | None = None
             pcm_bytes = b""
             try:
                 wav_arr = np.asarray(wav, dtype=np.float32)
-                clipped = np.clip(wav_arr, -1.0, 1.0)
+                finite_wav = np.nan_to_num(wav_arr, nan=0.0, posinf=1.0, neginf=-1.0)
+                clipped = np.clip(finite_wav, -1.0, 1.0)
                 clipped *= 32767.0
                 pcm_i16 = clipped.astype("<i2")
                 pcm_bytes = bytes(pcm_i16.tobytes())
@@ -330,6 +377,16 @@ class KartoffelTinyVocaTts:
                 if wav_arr is not None and wav_arr is not wav and hasattr(wav_arr, "fill"):
                     try:
                         wav_arr.fill(0.0)
+                    except Exception:
+                        pass
+                if (
+                    finite_wav is not None
+                    and finite_wav is not wav_arr
+                    and finite_wav is not wav
+                    and hasattr(finite_wav, "fill")
+                ):
+                    try:
+                        finite_wav.fill(0.0)
                     except Exception:
                         pass
                 if clipped is not None and hasattr(clipped, "fill"):
