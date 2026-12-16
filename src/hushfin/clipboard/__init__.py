@@ -10,11 +10,19 @@ from hushfin.clipboard.paste import (
     PasteStatus,
     PinnedPasteTarget,
     PinResult,
+    PortalCtrlVBackend,
     TargetClassification,
     TargetSnapshot,
     classify_paste_target,
     probe_dictate_paste_capabilities,
     targets_match,
+)
+from hushfin.clipboard.portal import (
+    PortalEnrollmentResult,
+    PortalPasteStatus,
+    PortalTokenStore,
+    PortalTokenStoreError,
+    RemoteDesktopPortalBackend,
 )
 from hushfin.clipboard.wayland import (
     ClipboardAdapter,
@@ -38,6 +46,12 @@ __all__ = [
     "PasteStatus",
     "PinResult",
     "PinnedPasteTarget",
+    "PortalCtrlVBackend",
+    "PortalEnrollmentResult",
+    "PortalPasteStatus",
+    "PortalTokenStore",
+    "PortalTokenStoreError",
+    "RemoteDesktopPortalBackend",
     "TargetClassification",
     "TargetSnapshot",
     "WaylandClipboard",

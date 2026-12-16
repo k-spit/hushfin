@@ -183,6 +183,7 @@ class HushfinDaemon:
         audio_cues: bool = True,
         audit_dictation_text: bool = False,
         dictate_auto_paste: bool = False,
+        dictate_paste_portal: bool = False,
         orca_prompt_bridge: bool = False,
         duck_other_apps: bool = False,
         duck_level_percent: int = DEFAULT_DUCK_LEVEL_PERCENT,
@@ -213,7 +214,10 @@ class HushfinDaemon:
         self._audit_dictation_text = bool(audit_dictation_text)
         if isinstance(dictate_auto_paste, bool) is False:
             raise ValueError("dictate_auto_paste must be a boolean.")
+        if isinstance(dictate_paste_portal, bool) is False:
+            raise ValueError("dictate_paste_portal must be a boolean.")
         self._dictate_auto_paste = dictate_auto_paste
+        self._dictate_paste_portal = dictate_paste_portal
         self._paster: DictationPaster | None = paster
         self._orca_prompt_bridge = bool(orca_prompt_bridge)
         self._preload_enabled = bool(preload) and not bool(dry_run)
@@ -426,6 +430,7 @@ class HushfinDaemon:
             "keep_audio": self._keep_audio,
             "audio_cues": self._audio_cues_enabled,
             "dictate_auto_paste": self._dictate_auto_paste,
+            "dictate_paste_portal": self._dictate_paste_portal,
             "last_dictate_paste": (
                 dict(self._last_dictate_paste) if self._last_dictate_paste is not None else None
             ),

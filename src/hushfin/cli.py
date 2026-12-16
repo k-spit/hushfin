@@ -26,6 +26,10 @@ from hushfin.clipboard.paste import (
     DryRunDictationPaster,
     probe_dictate_paste_capabilities,
 )
+from hushfin.clipboard.portal import (
+    PortalTokenStoreError,
+    RemoteDesktopPortalBackend,
+)
 from hushfin.clipboard.wayland import (
     ClipboardAdapter,
     DryRunClipboard,
@@ -128,6 +132,9 @@ def run_doctor(config: HushfinConfig) -> dict[str, Any]:
     wl_copy_available = is_wl_copy_available()
     notify_send_available = is_notify_send_available()
     paste_caps = probe_dictate_paste_capabilities()
+    portal_status = RemoteDesktopPortalBackend(
+        token_path=config.portal_paste_token_path,
+    ).probe_status()
 
     daemon_socket_reachable = False
     daemon_state: str | None = None
@@ -172,9 +179,15 @@ def run_doctor(config: HushfinConfig) -> dict[str, Any]:
         },
         "dictate_paste": {
             "dictate_auto_paste": config.dictate_auto_paste,
+            "dictate_paste_portal": config.dictate_paste_portal,
             "atspi_available": bool(paste_caps["atspi_available"]),
             "session_type": str(paste_caps["session_type"]),
             "supported_backend": str(paste_caps["supported_backend"]),
+            "portal_available": portal_status.portal_available,
+            "portal_version": portal_status.portal_version,
+            "portal_keyboard_supported": portal_status.keyboard_supported,
+            "portal_enrolled": portal_status.enrolled,
+            "portal_permission_store_state": portal_status.permission_store_state,
         },
         "daemon": {
             "socket_reachable": daemon_socket_reachable,
@@ -240,7 +253,10 @@ def _print_doctor_human(report: dict[str, Any]) -> None:
     dp = report["dictate_paste"]
     print(
         f"  Dictate paste: dictate_auto_paste={dp['dictate_auto_paste']} "
+        f"dictate_paste_portal={dp['dictate_paste_portal']} "
         f"atspi_available={dp['atspi_available']} "
+        f"portal_v={dp['portal_version']} portal_kbd={dp['portal_keyboard_supported']} "
+        f"portal_enrolled={dp['portal_enrolled']} "
         f"backend={dp['supported_backend']} session={dp['session_type']}"
     )
     dmn = report["daemon"]
@@ -502,6 +518,33 @@ def build_parser() -> argparse.ArgumentParser:
         help="Use in-memory audio instead of PipeWire output node (for headless CI).",
     )
 
+    p_portal = subparsers.add_parser(
+        "portal-paste",
+        help="Manage explicit GNOME Wayland RemoteDesktop keyboard-only enrollment for Ctrl+V.",
+    )
+    portal_sub = p_portal.add_subparsers(dest="portal_action", required=True)
+    p_portal_status = portal_sub.add_parser(
+        "status",
+        help="Inspect read-only RemoteDesktop v2 keyboard portal readiness and local enrollment.",
+    )
+    p_portal_status.add_argument("--json", action="store_true", dest="as_json", help="Output JSON.")
+    p_portal_enroll = portal_sub.add_parser(
+        "enroll",
+        help="Initiate the GNOME Remote Desktop keyboard-only approval dialog and save token.",
+    )
+    p_portal_enroll.add_argument(
+        "--timeout",
+        type=float,
+        default=60.0,
+        help="Seconds to wait for personal approval in the GNOME dialog (default: 60).",
+    )
+    p_portal_enroll.add_argument("--json", action="store_true", dest="as_json", help="Output JSON.")
+    p_portal_revoke = portal_sub.add_parser(
+        "revoke",
+        help="Delete Hushfin's local private Remote Desktop restore token.",
+    )
+    p_portal_revoke.add_argument("--json", action="store_true", dest="as_json", help="Output JSON.")
+
     return parser
 
 
@@ -723,7 +766,18 @@ def _cmd_daemon(
             desktop_notifications=config.desktop_notifications,
         )
         if config.dictate_auto_paste:
-            paster = AtspiDictationPaster(redactor=redactor)
+            portal_backend = (
+                RemoteDesktopPortalBackend(
+                    token_path=config.portal_paste_token_path,
+                    redactor=redactor,
+                )
+                if config.dictate_paste_portal
+                else None
+            )
+            paster = AtspiDictationPaster(
+                redactor=redactor,
+                portal_backend=portal_backend,
+            )
 
     sock_path = socket_override if socket_override is not None else config.control_socket_path
     daemon = HushfinDaemon(
@@ -743,6 +797,7 @@ def _cmd_daemon(
         audio_cues=config.audio_cues,
         audit_dictation_text=config.audit_dictation_text,
         dictate_auto_paste=config.dictate_auto_paste,
+        dictate_paste_portal=config.dictate_paste_portal and not dry_run,
         orca_prompt_bridge=config.orca_prompt_bridge,
         duck_other_apps=config.duck_other_apps and not dry_run,
         duck_level_percent=config.duck_level_percent,
@@ -791,6 +846,83 @@ def _cmd_bench(
     )
     print(json.dumps(report, indent=2))
     return 0
+
+
+def _cmd_portal_paste(
+    config: HushfinConfig,
+    *,
+    action: str,
+    timeout_s: float = 60.0,
+    as_json: bool = False,
+) -> int:
+    redactor = HushfinRedactor(exclude_projects=config.exclude_projects)
+    backend = RemoteDesktopPortalBackend(
+        token_path=config.portal_paste_token_path,
+        redactor=redactor,
+    )
+    if action == "status":
+        status = backend.probe_status()
+        payload = {
+            "dictate_auto_paste": config.dictate_auto_paste,
+            "dictate_paste_portal": config.dictate_paste_portal,
+            **status.to_dict(),
+        }
+        if as_json:
+            print(json.dumps(payload, indent=2))
+        else:
+            print(
+                f"Portal paste: available={status.portal_available} "
+                f"version={status.portal_version} keyboard={status.keyboard_supported} "
+                f"enrolled={status.enrolled} permission_store={status.permission_store_state}"
+            )
+            print(
+                f"Config opt-in: dictate_auto_paste={config.dictate_auto_paste} "
+                f"dictate_paste_portal={config.dictate_paste_portal}"
+            )
+            if status.detail:
+                print(f"Detail: {status.detail}")
+        return 0 if status.portal_available and status.keyboard_supported else 1
+
+    if action == "enroll":
+        result = backend.enroll(timeout_s=timeout_s)
+        if as_json:
+            print(json.dumps(result.to_dict(), indent=2))
+        else:
+            print(
+                f"Portal enroll: ok={result.ok} enrolled={result.enrolled} "
+                f"reason={result.reason}"
+            )
+            if result.detail:
+                print(result.detail)
+        return 0 if result.ok and result.enrolled else 1
+
+    if action == "revoke":
+        try:
+            removed = backend.revoke()
+        except PortalTokenStoreError as exc:
+            err_msg = redactor.redact_text(str(exc)).text
+            if as_json:
+                print(json.dumps({"ok": False, "revoked": False, "detail": err_msg}, indent=2))
+            else:
+                print(f"error: {err_msg}", file=sys.stderr)
+            return 1
+        out = {
+            "ok": True,
+            "revoked": removed,
+            "token_path": str(config.portal_paste_token_path),
+            "detail": (
+                "Removed local private restore token."
+                if removed
+                else "No local restore token was stored."
+            ),
+        }
+        if as_json:
+            print(json.dumps(out, indent=2))
+        else:
+            print(out["detail"])
+        return 0
+
+    return 2
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -846,6 +978,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             runs=args.runs,
             output=args.output,
             mock_audio=args.mock_audio,
+        )
+    if args.subcommand == "portal-paste":
+        return _cmd_portal_paste(
+            config,
+            action=args.portal_action,
+            timeout_s=float(getattr(args, "timeout", 60.0)),
+            as_json=bool(args.as_json),
         )
     return 2
 

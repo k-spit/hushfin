@@ -73,6 +73,11 @@ def default_duck_state_path(env: Mapping[str, str] | None = None) -> Path:
     return resolve_xdg_runtime_dir(env) / "hushfin" / "duck-state.json"
 
 
+def default_portal_paste_token_path(env: Mapping[str, str] | None = None) -> Path:
+    """Return the private XDG state file for the RemoteDesktop keyboard-only restore token."""
+    return resolve_xdg_state_home(env) / "hushfin" / "remote-desktop-paste.json"
+
+
 def default_control_socket_path(env: Mapping[str, str] | None = None) -> Path:
     """Return the default user-private Unix domain socket path."""
     return resolve_xdg_runtime_dir(env) / "hushfin" / "control.sock"
@@ -99,6 +104,7 @@ class HushfinConfig:
     audit_dictation_text: bool = False
     desktop_notifications: bool = False
     dictate_auto_paste: bool = False
+    dictate_paste_portal: bool = False
     duck_other_apps: bool = False
     duck_level_percent: int = DEFAULT_DUCK_LEVEL_PERCENT
     tts_provider: TtsProviderName = "auto"
@@ -107,6 +113,7 @@ class HushfinConfig:
     kartoffel_model_dir: Path | None = None
     audit_dir: Path = field(default_factory=default_audit_dir)
     control_socket_path: Path = field(default_factory=default_control_socket_path)
+    portal_paste_token_path: Path = field(default_factory=default_portal_paste_token_path)
 
     def __post_init__(self) -> None:
         _as_bool(self.keep_audio, "keep_audio")
@@ -141,6 +148,7 @@ class HushfinConfig:
         _as_bool(self.audit_dictation_text, "audit_dictation_text")
         _as_bool(self.desktop_notifications, "desktop_notifications")
         _as_bool(self.dictate_auto_paste, "dictate_auto_paste")
+        _as_bool(self.dictate_paste_portal, "dictate_paste_portal")
         _as_bool(self.duck_other_apps, "duck_other_apps")
         _as_int_in_range(
             self.duck_level_percent,
@@ -205,11 +213,13 @@ def load_config(
     resolved_path = config_path if config_path is not None else default_config_path(env)
     audit_dir = default_audit_dir(env)
     control_socket_path = default_control_socket_path(env)
+    portal_paste_token_path = default_portal_paste_token_path(env)
 
     if not resolved_path.exists():
         return HushfinConfig(
             audit_dir=audit_dir,
             control_socket_path=control_socket_path,
+            portal_paste_token_path=portal_paste_token_path,
         )
 
     with resolved_path.open("rb") as fh:
@@ -317,6 +327,11 @@ def load_config(
         if "dictate_auto_paste" in section
         else False
     )
+    dictate_paste_portal = (
+        _as_bool(section["dictate_paste_portal"], "dictate_paste_portal")
+        if "dictate_paste_portal" in section
+        else False
+    )
 
     duck_other_apps = (
         _as_bool(section["duck_other_apps"], "duck_other_apps")
@@ -384,6 +399,7 @@ def load_config(
         audit_dictation_text=audit_dictation_text,
         desktop_notifications=desktop_notifications,
         dictate_auto_paste=dictate_auto_paste,
+        dictate_paste_portal=dictate_paste_portal,
         duck_other_apps=duck_other_apps,
         duck_level_percent=duck_level_percent,
         tts_provider=tts_provider,
@@ -392,4 +408,5 @@ def load_config(
         kartoffel_model_dir=kartoffel_model_dir,
         audit_dir=audit_dir,
         control_socket_path=control_socket_path,
+        portal_paste_token_path=portal_paste_token_path,
     )

@@ -461,6 +461,20 @@ class DictationPaster(Protocol):
         ...
 
 
+@runtime_checkable
+class PortalCtrlVBackend(Protocol):
+    """Protocol for an opt-in pre-enrolled GNOME Wayland RemoteDesktop Ctrl+V backend."""
+
+    def paste_ctrl_v(
+        self,
+        target: PinnedPasteTarget,
+        *,
+        cancel_event: threading.Event | None = None,
+    ) -> PasteResult:
+        """Re-verify the pinned Orca chat target and send Ctrl+V once."""
+        ...
+
+
 WorkerRunner = Callable[
     [list[str], bytes, float],
     subprocess.CompletedProcess[bytes],
@@ -563,6 +577,7 @@ class AtspiDictationPaster:
         self,
         *,
         redactor: Redactor | None = None,
+        portal_backend: PortalCtrlVBackend | None = None,
         python_binary: str | None = None,
         worker_script: Path | None = None,
         pin_timeout_s: float = 1.2,
@@ -571,6 +586,7 @@ class AtspiDictationPaster:
         runner: WorkerRunner | None = None,
     ) -> None:
         self._redactor: Redactor = redactor if redactor is not None else HushfinRedactor()
+        self._portal_backend = portal_backend
         self._configured_python = python_binary
         self._resolved_python: str | None = None
         self._python_checked = False
@@ -720,10 +736,17 @@ class AtspiDictationPaster:
             )
 
         # If the pinned target does not expose AT-SPI EditableText (e.g. Chromium/Electron
-        # contenteditable ProseMirror on Wayland), never transmit dictated text to the worker:
-        # only run a text-free focus re-verification so we distinguish `focus_changed` from
-        # `backend_unavailable_editable_text_unsupported`, and leave text safely in clipboard.
+        # contenteditable ProseMirror on Wayland):
+        # 1. For a confirmed Orca Chat composer when the opt-in pre-enrolled RemoteDesktop
+        #    keyboard portal backend is enabled, delegate Ctrl+V without transmitting text.
+        # 2. Otherwise, run a text-free AT-SPI focus re-check to distinguish `focus_changed`
+        #    from `backend_unavailable_editable_text_unsupported`, leaving text in clipboard.
         if not snap.has_editable_text_iface:
+            if (
+                self._portal_backend is not None
+                and target.target_kind == "orca_chat_composer"
+            ):
+                return self._portal_backend.paste_ctrl_v(target, cancel_event=cancel_event)
             verify_data, err_reason, err_detail = self._run_worker(
                 {"action": "inspect", "preferred_pid": snap.app_pid},
                 timeout_s=self._pin_timeout_s,
