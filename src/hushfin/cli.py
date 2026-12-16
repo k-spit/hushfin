@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from hushfin import __version__
+from hushfin.audio.ducking import pactl_available
 from hushfin.audio.pipewire import PipeWireAudioIO, PipeWireDiscovery, PipeWireError
 from hushfin.bench import run_m1_benchmarks
 from hushfin.clipboard.wayland import (
@@ -194,6 +195,11 @@ def run_doctor(config: HushfinConfig) -> dict[str, Any]:
             "audit_dir": str(config.audit_dir),
             "control_socket_path": str(config.control_socket_path),
         },
+        "ducking": {
+            "duck_other_apps": config.duck_other_apps,
+            "duck_level_percent": config.duck_level_percent,
+            "pactl_available": pactl_available(),
+        },
         "voice_extras": {
             "local_stt_available": local_stt_available,
             "local_tts_available": local_tts_available,
@@ -250,6 +256,11 @@ def _print_doctor_human(report: dict[str, Any]) -> None:
     print(
         f"  Security: redaction={sec['active_redaction_backend']} "
         f"mcp_cordon={sec['mcp_cordon_available']} keep_audio={sec['keep_audio']}"
+    )
+    duck = report["ducking"]
+    print(
+        f"  Ducking: duck_other_apps={duck['duck_other_apps']} "
+        f"level={duck['duck_level_percent']}% pactl_available={duck['pactl_available']}"
     )
     vx = report["voice_extras"]
     print(
@@ -708,6 +719,8 @@ def _cmd_daemon(
         audio_cues=config.audio_cues,
         audit_dictation_text=config.audit_dictation_text,
         orca_prompt_bridge=config.orca_prompt_bridge,
+        duck_other_apps=config.duck_other_apps and not dry_run,
+        duck_level_percent=config.duck_level_percent,
         preload=not no_preload,
         dry_run=dry_run,
     )

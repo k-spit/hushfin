@@ -16,6 +16,8 @@ from hushfin.interfaces import DEFAULT_KARTOFFEL_VOICE, LanguageCode
 DEFAULT_INPUT_NODE_PATTERN = "Logitech_H570e"
 DEFAULT_OUTPUT_NODE_PATTERN = "Logitech_H570e"
 DEFAULT_BOT_NAME = "NEXUS"
+DEFAULT_DUCK_LEVEL_PERCENT = 15
+MAX_DUCK_LEVEL_PERCENT = 90
 VALID_LANGUAGES: frozenset[str] = frozenset({"en", "de", "auto"})
 VALID_TTS_PROVIDERS: frozenset[str] = frozenset({"auto", "synth", "piper", "kartoffel"})
 TtsProviderName = Literal["auto", "synth", "piper", "kartoffel"]
@@ -66,6 +68,11 @@ def default_audit_dir(env: Mapping[str, str] | None = None) -> Path:
     return resolve_xdg_state_home(env) / "hushfin" / "audit"
 
 
+def default_duck_state_path(env: Mapping[str, str] | None = None) -> Path:
+    """Return the crash-recovery journal path for background-audio ducking (runtime dir)."""
+    return resolve_xdg_runtime_dir(env) / "hushfin" / "duck-state.json"
+
+
 def default_control_socket_path(env: Mapping[str, str] | None = None) -> Path:
     """Return the default user-private Unix domain socket path."""
     return resolve_xdg_runtime_dir(env) / "hushfin" / "control.sock"
@@ -91,6 +98,8 @@ class HushfinConfig:
     redact_dictation: bool = True
     audit_dictation_text: bool = False
     desktop_notifications: bool = False
+    duck_other_apps: bool = False
+    duck_level_percent: int = DEFAULT_DUCK_LEVEL_PERCENT
     tts_provider: TtsProviderName = "auto"
     tts_model_path: Path | None = None
     tts_voice: str = DEFAULT_KARTOFFEL_VOICE
@@ -130,6 +139,13 @@ class HushfinConfig:
         _as_bool(self.redact_dictation, "redact_dictation")
         _as_bool(self.audit_dictation_text, "audit_dictation_text")
         _as_bool(self.desktop_notifications, "desktop_notifications")
+        _as_bool(self.duck_other_apps, "duck_other_apps")
+        _as_int_in_range(
+            self.duck_level_percent,
+            "duck_level_percent",
+            min_val=0,
+            max_val=MAX_DUCK_LEVEL_PERCENT,
+        )
         if self.tts_provider not in VALID_TTS_PROVIDERS:
             raise ValueError(
                 f"Config field 'tts_provider' must be one of {sorted(VALID_TTS_PROVIDERS)}."
@@ -141,6 +157,16 @@ def _as_bool(value: Any, name: str) -> bool:
     if isinstance(value, bool):
         return value
     raise ValueError(f"Config field {name!r} must be a boolean.")
+
+
+def _as_int_in_range(value: Any, name: str, *, min_val: int, max_val: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"Config field {name!r} must be an integer.")
+    if value < min_val or value > max_val:
+        raise ValueError(
+            f"Config field {name!r} must be between {min_val} and {max_val} (got {value})."
+        )
+    return value
 
 
 def _as_bounded_float(value: Any, name: str, *, min_val: float, max_val: float) -> float:
@@ -285,6 +311,22 @@ def load_config(
         else False
     )
 
+    duck_other_apps = (
+        _as_bool(section["duck_other_apps"], "duck_other_apps")
+        if "duck_other_apps" in section
+        else False
+    )
+    duck_level_percent = (
+        _as_int_in_range(
+            section["duck_level_percent"],
+            "duck_level_percent",
+            min_val=0,
+            max_val=MAX_DUCK_LEVEL_PERCENT,
+        )
+        if "duck_level_percent" in section
+        else DEFAULT_DUCK_LEVEL_PERCENT
+    )
+
     raw_tts_provider = section.get("tts_provider", "auto")
     if not isinstance(raw_tts_provider, str) or raw_tts_provider not in VALID_TTS_PROVIDERS:
         raise ValueError(
@@ -334,6 +376,8 @@ def load_config(
         redact_dictation=redact_dictation,
         audit_dictation_text=audit_dictation_text,
         desktop_notifications=desktop_notifications,
+        duck_other_apps=duck_other_apps,
+        duck_level_percent=duck_level_percent,
         tts_provider=tts_provider,
         tts_model_path=tts_model_path,
         tts_voice=tts_voice,

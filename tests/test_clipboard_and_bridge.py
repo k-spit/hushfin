@@ -21,6 +21,7 @@ from hushfin.orca.adapter import UnsafeOrcaBinaryError
 from hushfin.orca.bridge import (
     MAX_SPEECH_CLEAN_INPUT_CHARS,
     MAX_SPOKEN_CHARS,
+    SEEN_MESSAGE_ID_LIMIT,
     OrcaBridgeCancelledError,
     OrcaBridgeDisabledError,
     OrcaBridgeError,
@@ -31,6 +32,7 @@ from hushfin.orca.bridge import (
     cap_spoken_text,
     clean_for_speech,
     disabled_bridge_message,
+    extract_message_ids,
     parse_orca_json_output,
 )
 from hushfin.security.audit import AuditLogger
@@ -61,6 +63,17 @@ def _err(cmd: list[str], code: str, message: str) -> subprocess.CompletedProcess
         stdout=json.dumps({"ok": False, "error": {"code": code, "message": message}}),
         stderr="",
     )
+
+
+def _with_unique_ids(payload: dict[str, object], wait_no: int) -> dict[str, object]:
+    """Copy a `check --wait` payload with per-wait unique message ids (ids are never reused)."""
+    cloned = json.loads(json.dumps(payload))
+    result = cloned.get("result")
+    if isinstance(result, dict) and isinstance(result.get("messages"), list):
+        for entry in result["messages"]:
+            if isinstance(entry, dict) and isinstance(entry.get("id"), str):
+                entry["id"] = f"{entry['id']}#w{wait_no}"
+    return cloned  # type: ignore[no-any-return]
 
 
 def _terminal_entry(
@@ -390,6 +403,10 @@ def test_bridge_full_lifecycle_redacted_body_file_permissions_keepalive_and_clea
                 stdout=json.dumps({"ok": True, "result": {"sent": True}}),
                 stderr="",
             )
+        if cmd[1:3] == ["orchestration", "check"]:
+            # Non-blocking mailbox drain before each send: never `--wait`.
+            assert "--wait" not in cmd
+            return _ok(cmd, {"messages": []})
         raise AssertionError(f"Unexpected runner command: {cmd}")
 
     def _mock_popen(cmd: list[str]) -> subprocess.Popen[str]:
@@ -502,6 +519,8 @@ def test_bridge_body_file_cleaned_up_on_send_error(tmp_path: Path) -> None:
                 stdout=json.dumps({"ok": False, "error": {"code": "FAIL", "message": "boom"}}),
                 stderr="",
             )
+        if cmd[1:3] == ["orchestration", "check"]:
+            return _ok(cmd, {"messages": []})
         raise AssertionError(cmd)
 
     bridge = OrcaVoiceBridge(enabled=True, cli_path=str(fake_bin), runner=_with_terminals(_runner))
@@ -892,9 +911,15 @@ def test_bridge_spoken_cap_and_full_reply_in_audit_only(tmp_path: Path) -> None:
             cmd, 0, stdout=json.dumps({"ok": True, "result": {"sent": True}}), stderr=""
         )
 
+    waits = 0
+
     def _popen(cmd: list[str]) -> subprocess.Popen[str]:
+        nonlocal waits
         del cmd
-        payload = json.dumps({"ok": True, "result": {"messages": batch}})
+        waits += 1
+        payload = json.dumps(
+            _with_unique_ids({"ok": True, "result": {"messages": batch}}, waits)
+        )
         return subprocess.Popen(
             [sys.executable, "-c", f"print({payload!r})"],
             stdout=subprocess.PIPE,
@@ -1001,27 +1026,38 @@ def test_bridge_no_duplicate_resend_on_non_stale_errors(tmp_path: Path) -> None:
                 return subprocess.CompletedProcess(
                     cmd, 0, stdout=json.dumps({"ok": True, "result": {"sent": True}}), stderr=""
                 )
+        if cmd[1:3] == ["orchestration", "check"]:
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout=json.dumps({"ok": True, "result": {"messages": []}}), stderr=""
+            )
         raise AssertionError(f"Unexpected cmd: {cmd}")
 
+    waits = 0
+
     def _popen(cmd: list[str]) -> subprocess.Popen[str]:
+        nonlocal waits
         del cmd
+        waits += 1
         payload = json.dumps(
-            {
-                "ok": True,
-                "result": {
-                    "messages": [
-                        {
-                            "id": "m1",
-                            "type": "reply",
-                            "from": "bot:NEXUS",
-                            "subject": "ok",
-                            "body": "All good.",
-                            "priority": "normal",
-                            "payload": {},
-                        }
-                    ]
+            _with_unique_ids(
+                {
+                    "ok": True,
+                    "result": {
+                        "messages": [
+                            {
+                                "id": "m1",
+                                "type": "reply",
+                                "from": "bot:NEXUS",
+                                "subject": "ok",
+                                "body": "All good.",
+                                "priority": "normal",
+                                "payload": {},
+                            }
+                        ]
+                    },
                 },
-            }
+                waits,
+            )
         )
         return subprocess.Popen(
             [sys.executable, "-c", f"print({payload!r})"],
@@ -1165,6 +1201,13 @@ class _BridgeHarness:
         self.run_creates: list[list[str]] = []
         self.sends: list[list[str]] = []
         self.checks: list[list[str]] = []
+        self.drains: list[list[str]] = []
+        # FIFO batches already sitting in the bridge mailbox; each non-blocking check consumes one.
+        self.mailbox_batches: list[list[dict[str, object]]] = []
+        # Optional per-wait payload queue (falls back to `check_payload` when exhausted).
+        self.wait_queue: list[dict[str, object]] = []
+        self.events: list[str] = []
+        self._waits = 0
         # Per-call overrides: callables returning a CompletedProcess or None for "ok".
         self.run_create_hook: Callable[[list[str]], subprocess.CompletedProcess[str] | None] = (
             lambda cmd: None
@@ -1206,15 +1249,28 @@ class _BridgeHarness:
             return _ok(cmd, {"runId": f"run_{len(self.run_creates)}", "objective": "x"})
         if cmd[1:3] == ["orchestration", "send"]:
             self.sends.append(cmd)
+            self.events.append("send")
             hooked = self.send_hook(cmd)
             if hooked is not None:
                 return hooked
             return _ok(cmd, {"sent": True})
+        if cmd[1:3] == ["orchestration", "check"]:
+            # Immediate consuming read used to drain the mailbox (never `--wait`).
+            assert "--wait" not in cmd
+            self.drains.append(cmd)
+            self.events.append("drain")
+            drained = self.mailbox_batches.pop(0) if self.mailbox_batches else []
+            return _ok(cmd, {"messages": drained})
         raise AssertionError(f"Unexpected cmd: {cmd}")
 
     def _popen(self, cmd: list[str]) -> subprocess.Popen[str]:
         self.checks.append(cmd)
-        payload = json.dumps(self.check_payload)
+        self.events.append("wait")
+        self._waits += 1
+        if self.wait_queue:
+            payload = json.dumps(self.wait_queue.pop(0))
+        else:
+            payload = json.dumps(_with_unique_ids(self.check_payload, self._waits))
         return subprocess.Popen(
             [sys.executable, "-c", f"print({payload!r})"],
             stdout=subprocess.PIPE,
@@ -1621,3 +1677,161 @@ def test_bridge_end_to_end_with_observed_status_reply_caps_and_redacts(tmp_path:
     assert "Worker finished noise" not in reply.raw_reply
     assert "Our own" not in reply.raw_reply
     assert reply.spoken_text.endswith("Details are in the chat.")
+
+
+# ---------------------------------------------------------------------------
+# 5. Mailbox hardening: drain before send, seen-id set, no off-by-one replies
+# ---------------------------------------------------------------------------
+
+
+def _reply(msg_id: str, body: str) -> dict[str, object]:
+    """Exact observed shape of a NEXUS answer (`orchestration reply` => type status)."""
+    return _msg(msg_id, "status", NEXUS_SESSION, "Re: Hushfin voice prompt", body)
+
+
+def _wait_result(*messages: dict[str, object]) -> dict[str, object]:
+    return {"ok": True, "result": {"messages": list(messages)}}
+
+
+def test_bridge_drains_mailbox_before_send_and_never_speaks_stale_reply(tmp_path: Path) -> None:
+    terminals = FakeOrcaTerminals(existing=[_terminal_entry(OWN_HANDLE)])
+    h = _BridgeHarness(tmp_path, terminals)
+    h.mailbox_batches = [[_reply("msg_stale0001", "STALE answer to an earlier prompt.")]]
+    h.wait_queue = [_wait_result(_reply("msg_fresh0001", "Fresh answer."))]
+
+    reply = h.bridge.send_prompt("What is NEXUS waiting on?")
+
+    assert reply.raw_reply == "Fresh answer."
+    assert "STALE" not in reply.spoken_text
+    # Drain (non-blocking, never --wait, bound to our terminal and Run) strictly precedes send.
+    assert h.events.index("drain") < h.events.index("send") < h.events.index("wait")
+    drain_cmd = h.drains[0]
+    assert drain_cmd[1:3] == ["orchestration", "check"]
+    assert _flag(drain_cmd, "--terminal") == OWN_HANDLE
+    assert _flag(drain_cmd, "--run") == "run_1"
+    assert "--wait" not in drain_cmd and "--json" in drain_cmd
+
+
+def test_bridge_drain_consumes_every_waiting_batch_until_empty(tmp_path: Path) -> None:
+    h = _BridgeHarness(tmp_path, FakeOrcaTerminals())
+    h.mailbox_batches = [
+        [_reply("msg_s1", "stale one"), _reply("msg_s2", "stale two")],
+        [_reply("msg_s3", "stale three")],
+    ]
+    h.wait_queue = [_wait_result(_reply("msg_new", "The real answer."))]
+    reply = h.bridge.send_prompt("Hello")
+    assert reply.raw_reply == "The real answer."
+    assert len(h.drains) == 3  # two non-empty batches + the empty one that ends the drain
+    assert h.mailbox_batches == []
+
+
+def test_bridge_two_prompts_in_a_row_are_not_shifted_by_a_stray_extra_reply(
+    tmp_path: Path,
+) -> None:
+    """Off-by-one regression from the live test: a stray extra reply shifted every later answer."""
+    h = _BridgeHarness(tmp_path, FakeOrcaTerminals())
+    # Prompt 1 is answered, then NEXUS also leaves a stray duplicate reply in the mailbox.
+    h.wait_queue = [_wait_result(_reply("msg_a1", "Answer one."))]
+    first = h.bridge.send_prompt("First question")
+    assert first.raw_reply == "Answer one."
+    h.mailbox_batches = [[_reply("msg_a1_stray", "Answer one, again.")]]
+
+    # Prompt 2 must be answered by ITS reply, not by the stray leftover of prompt 1.
+    h.wait_queue = [_wait_result(_reply("msg_a2", "Answer two."))]
+    second = h.bridge.send_prompt("Second question")
+    assert second.raw_reply == "Answer two."
+
+    h.wait_queue = [_wait_result(_reply("msg_a3", "Answer three."))]
+    third = h.bridge.send_prompt("Third question")
+    assert third.raw_reply == "Answer three."
+    assert h.drains and all("--wait" not in c for c in h.drains)
+
+
+def test_bridge_never_speaks_an_already_seen_id_even_when_the_drain_is_unavailable(
+    tmp_path: Path,
+) -> None:
+    h = _BridgeHarness(tmp_path, FakeOrcaTerminals())
+    h.wait_queue = [_wait_result(_reply("msg_b1", "Answer one."))]
+    assert h.bridge.send_prompt("One").raw_reply == "Answer one."
+
+    # The drain command now fails; the redelivered old id plus a new one arrive in one batch.
+    original_runner = h._runner
+
+    def _runner(cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+        if cmd[1:3] == ["orchestration", "check"]:
+            return _err(cmd, "internal_error", "boom")
+        return original_runner(cmd, timeout)
+
+    h.bridge._runner = FakeOrcaTerminals().wrap(_runner)  # type: ignore[assignment]
+    h.wait_queue = [
+        _wait_result(_reply("msg_b1", "Answer one."), _reply("msg_b2", "Answer two."))
+    ]
+    reply = h.bridge.send_prompt("Two")
+    assert reply.raw_reply == "Answer two."
+
+
+def test_bridge_waits_on_when_a_batch_only_holds_seen_or_noise_messages(tmp_path: Path) -> None:
+    h = _BridgeHarness(tmp_path, FakeOrcaTerminals())
+    h.wait_queue = [_wait_result(_reply("msg_c1", "Answer one."))]
+    h.bridge.send_prompt("One")
+
+    h.wait_queue = [
+        _wait_result(_reply("msg_c1", "Answer one.")),  # already delivered: skipped
+        _wait_result(_msg("n1", "worker_done", "worker:x", "Done", "Noise.")),  # lifecycle noise
+        _wait_result(_reply("msg_c2", "Answer two.")),
+    ]
+    reply = h.bridge.send_prompt("Two")
+    assert reply.raw_reply == "Answer two."
+    assert len([e for e in h.events if e == "wait"]) == 4  # 1 for prompt one + 3 for prompt two
+
+
+def test_bridge_times_out_instead_of_speaking_only_stale_messages(tmp_path: Path) -> None:
+    h = _BridgeHarness(tmp_path, FakeOrcaTerminals())
+    h.mailbox_batches = [[_reply("msg_d0", "Stale.")]]
+    h.wait_queue = [_wait_result(_reply("msg_d0", "Stale."))] * 6
+    with pytest.raises(OrcaBridgeTimeoutError, match="No reply message"):
+        h.bridge.send_prompt("Hello?")
+
+
+def test_bridge_drain_failure_is_non_fatal_and_send_still_happens(tmp_path: Path) -> None:
+    h = _BridgeHarness(tmp_path, FakeOrcaTerminals())
+    original_runner = h._runner
+
+    def _runner(cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+        if cmd[1:3] == ["orchestration", "check"]:
+            raise subprocess.TimeoutExpired(cmd=cmd, timeout=timeout)
+        return original_runner(cmd, timeout)
+
+    h.bridge._runner = FakeOrcaTerminals().wrap(_runner)  # type: ignore[assignment]
+    reply = h.bridge.send_prompt("Hello")
+    assert reply.raw_reply == "All good."
+    assert len(h.sends) == 1
+
+
+def test_seen_message_id_set_is_bounded_and_evicts_oldest(tmp_path: Path) -> None:
+    h = _BridgeHarness(tmp_path, FakeOrcaTerminals())
+    bridge = h.bridge
+    bridge._remember_message_ids([f"msg_{i}" for i in range(SEEN_MESSAGE_ID_LIMIT + 100)])
+    seen = bridge._seen_ids_snapshot()
+    assert len(seen) == SEEN_MESSAGE_ID_LIMIT
+    assert "msg_0" not in seen and "msg_99" not in seen
+    assert f"msg_{SEEN_MESSAGE_ID_LIMIT + 99}" in seen
+
+
+def test_extract_reply_ignores_seen_ids_and_message_ids_are_collected() -> None:
+    batch = {"messages": [_reply("msg_old", "Old answer."), _reply("msg_new", "New answer.")]}
+    assert extract_message_ids(batch) == ["msg_old", "msg_new"]
+    assert (
+        _extract_reply_from_check_result(batch, own_handle=OWN_HANDLE, ignore_ids={"msg_new"})
+        == "Old answer."
+    )
+    assert (
+        _extract_reply_from_check_result(
+            batch, own_handle=OWN_HANDLE, ignore_ids={"msg_old", "msg_new"}
+        )
+        is None
+    )
+    # Real `Delivery` envelope shape (single message, no top-level `messages`).
+    delivery = {"Delivery": {"id": "del_1", "messages": [_reply("msg_x", "Via delivery.")]}}
+    assert extract_message_ids(delivery) == ["msg_x"]
+    assert _extract_reply_from_check_result(delivery, ignore_ids={"msg_x"}) is None

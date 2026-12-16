@@ -11,8 +11,14 @@ from pathlib import Path
 from typing import Any, Literal
 
 from hushfin.audio.cues import CuePlayer
+from hushfin.audio.ducking import StreamDucker, journal_exists
 from hushfin.audio.pipewire import PipeWireError, zero_bytearray
 from hushfin.clipboard.wayland import ClipboardAdapter, ClipboardError, DryRunClipboard
+from hushfin.config import (
+    DEFAULT_DUCK_LEVEL_PERCENT,
+    MAX_DUCK_LEVEL_PERCENT,
+    default_duck_state_path,
+)
 from hushfin.control.socket import ControlSocketServer
 from hushfin.interfaces import (
     AudioHealth,
@@ -169,6 +175,10 @@ class HushfinDaemon:
         audio_cues: bool = True,
         audit_dictation_text: bool = False,
         orca_prompt_bridge: bool = False,
+        duck_other_apps: bool = False,
+        duck_level_percent: int = DEFAULT_DUCK_LEVEL_PERCENT,
+        ducker: StreamDucker | None = None,
+        duck_state_path: Path | None = None,
         preload: bool = True,
         dry_run: bool = False,
         install_sigusr1: bool = True,
@@ -195,6 +205,30 @@ class HushfinDaemon:
         self._preload_enabled = bool(preload) and not bool(dry_run)
         self._dry_run = bool(dry_run)
         self._install_sigusr1 = bool(install_sigusr1)
+
+        if isinstance(duck_other_apps, bool) is False:
+            raise ValueError("duck_other_apps must be a boolean.")
+        if (
+            isinstance(duck_level_percent, bool)
+            or not isinstance(duck_level_percent, int)
+            or not 0 <= duck_level_percent <= MAX_DUCK_LEVEL_PERCENT
+        ):
+            raise ValueError(
+                f"duck_level_percent must be an integer between 0 and {MAX_DUCK_LEVEL_PERCENT}."
+            )
+        self._duck_other_apps = duck_other_apps
+        self._duck_level_percent = duck_level_percent
+        self._duck_state_path: Path = (
+            duck_state_path if duck_state_path is not None else default_duck_state_path()
+        )
+        self._ducker: StreamDucker | None = ducker
+        if self._ducker is None and self._duck_other_apps and not self._dry_run:
+            self._ducker = self._build_ducker()
+        elif self._ducker is not None:
+            self._ducker.on_error = self._on_ducking_error
+        # Serializes begin/restore; lock order is always `_duck_lock` -> `_lock`, never reverse.
+        self._duck_lock = threading.Lock()
+        self._duck_owner_gen: int | None = None
 
         self._cues = CuePlayer(audio, enabled=self._audio_cues_enabled)
 
@@ -231,6 +265,91 @@ class HushfinDaemon:
         with self._lock:
             return self._turn_generation == gen
 
+    # ------------------------------------------------------------------
+    # Background-audio ducking (opt-in). Every entry point is fail-open: ducking problems are
+    # recorded (redacted) and never raise into the capture/turn path.
+    # ------------------------------------------------------------------
+
+    def _build_ducker(self) -> StreamDucker:
+        return StreamDucker(
+            level_percent=self._duck_level_percent,
+            journal_path=self._duck_state_path,
+            redact=lambda text: self._redactor.redact_text(text).text,
+            on_error=self._on_ducking_error,
+        )
+
+    def _on_ducking_error(self, message: str) -> None:
+        try:
+            message = self._redactor.redact_text(message).text
+        except Exception:
+            message = "ducking error (message withheld: redaction failed)"
+        with self._lock:
+            self._last_error = f"ducking: {message}"
+        if self._audit is not None:
+            try:
+                self._audit.log_event("daemon_ducking_error", {"error": message})
+            except Exception:
+                pass
+
+    def _note_ducking_exception(self, exc: BaseException) -> None:
+        try:
+            self._on_ducking_error(self._redactor.redact_text(str(exc)).text)
+        except Exception:
+            pass
+
+    @property
+    def ducking_enabled(self) -> bool:
+        return self._duck_other_apps and self._ducker is not None
+
+    def _begin_ducking(self, gen: int) -> None:
+        """Duck other apps for turn `gen` unless a newer turn already superseded it."""
+        ducker = self._ducker
+        if not self._duck_other_apps or ducker is None:
+            return
+        try:
+            with self._duck_lock:
+                if not self._is_current_gen(gen):
+                    return
+                if self._duck_owner_gen is not None and self._duck_owner_gen != gen:
+                    ducker.restore()  # leftover of an older turn: restore before re-ducking
+                self._duck_owner_gen = gen
+                ducker.begin()
+        except Exception as exc:
+            self._note_ducking_exception(exc)
+
+    def _restore_ducking(self, max_gen: int | None) -> None:
+        """Restore ducked streams if the current ducking belongs to turn `<= max_gen`.
+
+        A stale worker (older generation) can therefore never restore ducking that a newer turn
+        started; `max_gen=None` forces a restore (shutdown).
+        """
+        ducker = self._ducker
+        if ducker is None:
+            return
+        try:
+            with self._duck_lock:
+                owner = self._duck_owner_gen
+                if max_gen is not None and owner is not None and owner > max_gen:
+                    return
+                self._duck_owner_gen = None
+                ducker.restore()
+        except Exception as exc:
+            self._note_ducking_exception(exc)
+
+    def _recover_ducking_orphans(self) -> None:
+        """Restore volumes left ducked by a crashed daemon (journal), before serving."""
+        try:
+            ducker = self._ducker
+            if ducker is None:
+                if not journal_exists(self._duck_state_path):
+                    return
+                ducker = self._build_ducker()
+            restored = ducker.recover_orphans()
+            if restored and self._audit is not None:
+                self._audit.log_event("daemon_ducking_orphan_recovery", {"streams": restored})
+        except Exception as exc:
+            self._note_ducking_exception(exc)
+
     def preload_models(self) -> bool:
         """Preload STT and TTS models into memory when enabled and not in `--dry-run`."""
         if not self._preload_enabled:
@@ -250,6 +369,8 @@ class HushfinDaemon:
             "keep_audio": self._keep_audio,
             "audio_cues": self._audio_cues_enabled,
             "orca_prompt_bridge": self._orca_prompt_bridge,
+            "duck_other_apps": self._duck_other_apps,
+            "ducking_active": bool(self._ducker is not None and self._ducker.active),
             "dry_run": self._dry_run,
             "preloaded": self._preloaded,
             "last_flush_ms": self._last_flush_ms,
@@ -471,6 +592,7 @@ class HushfinDaemon:
         with self._lock:
             was_active = self._state != DaemonState.IDLE
             self._turn_generation += 1
+            abort_gen = self._turn_generation
             cancel_ev = self._cancel_event
             stop_ev = self._capture_stop_event
             self._cancel_event = None
@@ -490,6 +612,9 @@ class HushfinDaemon:
 
         with self._lock:
             self._last_flush_ms = total_ms
+
+        # Latency above excludes this: restoring other apps' volume must not slow the abort.
+        self._restore_ducking(abort_gen)
 
         if play_cancel_cue and was_active:
             self._cues.play("cancel")
@@ -556,11 +681,19 @@ class HushfinDaemon:
             if cancel_ev.is_set() or not self._is_current_gen(gen):
                 return
 
+            # Duck right after the mic-muted check passed and capture is about to start.
+            self._begin_ducking(gen)
+
             try:
-                pcm = self._audio.capture_16k(
-                    stop_ev,
-                    max_seconds=self._max_capture_seconds,
-                )
+                try:
+                    pcm = self._audio.capture_16k(
+                        stop_ev,
+                        max_seconds=self._max_capture_seconds,
+                    )
+                finally:
+                    if mode == "dictate":
+                        # DICTATE restores as soon as capture ends (stop, auto-stop, cancel, error).
+                        self._restore_ducking(gen)
                 if cancel_ev.is_set() or not self._is_current_gen(gen):
                     return
 
@@ -619,6 +752,10 @@ class HushfinDaemon:
                     {"mode": mode, "error": safe_err},
                 )
         finally:
+            # NEXUS keeps other apps ducked through PROCESSING and SPEAKING and restores here when
+            # the turn ends (reply finished, interrupted, bridge error, cancel). A stale worker
+            # (older generation) is a no-op and can never restore a newer turn's ducking.
+            self._restore_ducking(gen)
             with self._lock:
                 if self._turn_generation == gen:
                     self._state = DaemonState.IDLE
@@ -788,6 +925,7 @@ class HushfinDaemon:
             audit_event="daemon_shutdown",
             play_cancel_cue=False,
         )
+        self._restore_ducking(None)
         server = self._server
         self._server = None
         if server is not None:
@@ -799,6 +937,8 @@ class HushfinDaemon:
         """Preload models, bind control socket, and serve until SIGINT/SIGTERM or stop_event."""
         shutdown_ev = stop_event if stop_event is not None else threading.Event()
 
+        # Before serving (and before slow model preloading): undo ducking a crash left behind.
+        self._recover_ducking_orphans()
         self.preload_models()
         self.start_server()
 

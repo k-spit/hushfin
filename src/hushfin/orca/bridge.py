@@ -11,7 +11,8 @@ import subprocess
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Mapping
+from collections import OrderedDict
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -50,6 +51,12 @@ _FENCE_LINE_RE = re.compile(r"^[ \t]*(`{3,}|~{3,})")
 _SENTENCE_END_RE = re.compile(r"[.!?](?:\s|$)")
 
 BRIDGE_PROMPT_SUBJECT = "Hushfin voice prompt"
+# Bounded in-process memory of message ids already drained/delivered (never spoken twice).
+SEEN_MESSAGE_ID_LIMIT = 500
+# A consuming `check` returns one FIFO batch; drain at most this many batches before each send.
+_DRAIN_MAX_BATCHES = 5
+# Re-wait (within the overall reply deadline) when a batch held nothing speakable/new.
+_REWAIT_MAX_ATTEMPTS = 4
 # The bridge Run is dedicated to this bridge. `orchestration reply` always yields type `status`,
 # so only worker lifecycle messages are excluded from reply candidates.
 _NOISE_MESSAGE_TYPES: frozenset[str] = frozenset({"worker_done", "escalation"})
@@ -489,23 +496,8 @@ def _is_reply_subject(subject: str) -> bool:
     return subj.startswith("re:") and BRIDGE_PROMPT_SUBJECT.lower() in subj
 
 
-def _extract_reply_from_check_result(
-    result: dict[str, Any],
-    *,
-    bot_name: str | None = None,
-    own_handle: str | None = None,
-) -> str | None:
-    """Select the single newest relevant reply from `orchestration check --wait --json` output.
-
-    The bridge Run is dedicated to this bridge, so any message not sent by our own terminal handle
-    is a candidate. Selection (always a single message, never the whole batch):
-
-    1. newest non-own message whose subject is `Re: ...Hushfin voice prompt...`;
-    2. otherwise the newest non-own message whose type is not `worker_done`/`escalation`
-       (`orchestration reply` yields type `status`, which is therefore accepted).
-
-    Within a tier a sender matching `bot_name` is preferred, never required.
-    """
+def _collect_check_entries(result: dict[str, Any]) -> list[Any]:
+    """Flatten the message entries of a `check --json` result (all observed container shapes)."""
     candidates: list[Any] = []
     for container_key in ("messages", "deliveries", "items", "inbox"):
         items = result.get(container_key)
@@ -529,10 +521,58 @@ def _extract_reply_from_check_result(
                     candidates.extend(entry["messages"])
                 else:
                     candidates.append(entry)
+    return candidates
+
+
+def _extract_message_id(entry: Any) -> str:
+    if not isinstance(entry, dict):
+        return ""
+    for key in ("id", "message_id", "messageId"):
+        val = entry.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return ""
+
+
+def extract_message_ids(result: dict[str, Any]) -> list[str]:
+    """Return the ids of every message in a `check --json` result (messages lacking ids skipped)."""
+    ids: list[str] = []
+    for entry in _collect_check_entries(result):
+        msg_id = _extract_message_id(entry)
+        if msg_id:
+            ids.append(msg_id)
+    return ids
+
+
+def _extract_reply_from_check_result(
+    result: dict[str, Any],
+    *,
+    bot_name: str | None = None,
+    own_handle: str | None = None,
+    ignore_ids: Collection[str] | None = None,
+) -> str | None:
+    """Select the single newest relevant reply from `orchestration check --wait --json` output.
+
+    The bridge Run is dedicated to this bridge, so any message not sent by our own terminal handle
+    is a candidate. Selection (always a single message, never the whole batch):
+
+    1. newest non-own message whose subject is `Re: ...Hushfin voice prompt...`;
+    2. otherwise the newest non-own message whose type is not `worker_done`/`escalation`
+       (`orchestration reply` yields type `status`, which is therefore accepted).
+
+    Within a tier a sender matching `bot_name` is preferred, never required. Messages whose id is
+    in `ignore_ids` (already drained or delivered) are never selected.
+    """
+    candidates = _collect_check_entries(result)
+    ignored = ignore_ids if ignore_ids is not None else ()
 
     own = own_handle.strip() if own_handle else ""
     parsed_entries: list[tuple[str, str, str, str]] = []
+    skipped_seen = False
     for entry in candidates:
+        if ignored and _extract_message_id(entry) in ignored:
+            skipped_seen = True
+            continue
         text = _extract_message_text(entry)
         if not text:
             continue
@@ -558,8 +598,8 @@ def _extract_reply_from_check_result(
             return tier[0][3]
         return None
 
-    if candidates:
-        # Every candidate was our own message (or empty): nothing to speak.
+    if candidates or skipped_seen:
+        # Every candidate was our own message, already seen, or empty: nothing to speak.
         return None
 
     if _extract_message_type(result) in _NOISE_MESSAGE_TYPES:
@@ -626,6 +666,8 @@ class OrcaVoiceBridge:
         self._run_id: str | None = None
         self._wait_lock = threading.Lock()
         self._active_wait_proc: subprocess.Popen[str] | None = None
+        self._seen_lock = threading.Lock()
+        self._seen_message_ids: OrderedDict[str, None] = OrderedDict()
 
     @property
     def enabled(self) -> bool:
@@ -677,6 +719,63 @@ class OrcaVoiceBridge:
                     proc.wait(timeout=0.2)
                 except subprocess.TimeoutExpired:
                     pass
+
+    # ------------------------------------------------------------------
+    # Mailbox hygiene: a stray extra reply left in the bridge Run mailbox must never be spoken
+    # for a later prompt (that shifts every following answer by one).
+    # ------------------------------------------------------------------
+
+    def _remember_message_ids(self, ids: Collection[str]) -> None:
+        """Remember ids already drained/delivered (bounded to `SEEN_MESSAGE_ID_LIMIT`)."""
+        if not ids:
+            return
+        with self._seen_lock:
+            for msg_id in ids:
+                self._seen_message_ids[msg_id] = None
+                self._seen_message_ids.move_to_end(msg_id)
+            while len(self._seen_message_ids) > SEEN_MESSAGE_ID_LIMIT:
+                self._seen_message_ids.popitem(last=False)
+
+    def _seen_ids_snapshot(self) -> frozenset[str]:
+        with self._seen_lock:
+            return frozenset(self._seen_message_ids)
+
+    def _drain_mailbox(self, binary: str, handle: str, run_id: str) -> int:
+        """Consume everything already waiting in the bridge mailbox (non-blocking, no `--wait`).
+
+        Verified against the real CLI: a plain `orchestration check --terminal <h> --run <r>` is an
+        immediate consuming read of the oldest unread FIFO batch (empty `messages` once drained).
+        Drain failures are non-fatal: the subsequent send surfaces any real identity/run problem and
+        the seen-id set still protects against re-speaking known messages.
+        """
+        drained = 0
+        for _ in range(_DRAIN_MAX_BATCHES):
+            cmd = [
+                binary,
+                "orchestration",
+                "check",
+                "--terminal",
+                handle,
+                "--run",
+                run_id,
+                "--json",
+            ]
+            try:
+                batch = self._run_json_command(cmd)
+            except OrcaBridgeError as exc:
+                if self._audit is not None:
+                    self._audit.log_event(
+                        "orca_bridge_mailbox_drain_error",
+                        {"run_id": run_id, "error": self._redact_err(str(exc))},
+                    )
+                break
+            entries = _collect_check_entries(batch)
+            if not entries:
+                break
+            ids = extract_message_ids(batch)
+            self._remember_message_ids(ids)
+            drained += len(entries)
+        return drained
 
     def _run_json_command(self, cmd: list[str]) -> dict[str, Any]:
         try:
@@ -926,11 +1025,13 @@ class OrcaVoiceBridge:
         handle: str,
         *,
         cancel_event: threading.Event | None,
+        timeout_s: float | None = None,
     ) -> dict[str, Any]:
         if cancel_event is not None and cancel_event.is_set():
             raise OrcaBridgeCancelledError("Orca bridge wait cancelled before start.")
 
-        timeout_ms = int(self._reply_timeout_s * 1000)
+        wait_s = self._reply_timeout_s if timeout_s is None else max(0.5, float(timeout_s))
+        timeout_ms = int(wait_s * 1000)
         cmd = [
             binary,
             "orchestration",
@@ -989,7 +1090,7 @@ class OrcaVoiceBridge:
         t_out.start()
         t_err.start()
 
-        deadline = time.monotonic() + self._reply_timeout_s + 5.0
+        deadline = time.monotonic() + wait_s + 5.0
         try:
             while proc.poll() is None:
                 if cancel_event is not None and cancel_event.is_set():
@@ -1071,6 +1172,10 @@ class OrcaVoiceBridge:
         if cancel_event is not None and cancel_event.is_set():
             raise OrcaBridgeCancelledError("Orca bridge cancelled before send.")
 
+        # Consume anything already waiting so a stray/late reply from an earlier prompt can never
+        # be mistaken for the answer to this one.
+        drained_count = self._drain_mailbox(binary, handle, run_id)
+
         temp_dir, body_path = self._write_private_body_file(safe_prompt)
         try:
             try:
@@ -1094,18 +1199,36 @@ class OrcaVoiceBridge:
         if cancel_event is not None and cancel_event.is_set():
             raise OrcaBridgeCancelledError("Orca bridge cancelled after send.")
 
-        try:
-            check_result = self._wait_for_reply(
-                binary, run_id, handle, cancel_event=cancel_event
+        extracted: str | None = None
+        reply_deadline = time.monotonic() + self._reply_timeout_s
+        for attempt in range(1 + _REWAIT_MAX_ATTEMPTS):
+            remaining = reply_deadline - time.monotonic()
+            if attempt > 0 and remaining < 1.0:
+                break
+            try:
+                check_result = self._wait_for_reply(
+                    binary,
+                    run_id,
+                    handle,
+                    cancel_event=cancel_event,
+                    timeout_s=remaining if attempt > 0 else None,
+                )
+            except OrcaBridgeError as exc:
+                if _is_terminal_gone_error(exc):
+                    # The prompt may already be delivered: never resend; rebuild identity next time.
+                    self._invalidate_identity()
+                raise
+            # Never speak a message id that was already drained or delivered; only after the
+            # selection do we mark every id of this batch as seen (they are consumed either way).
+            extracted = _extract_reply_from_check_result(
+                check_result,
+                bot_name=self._bot_name,
+                own_handle=handle,
+                ignore_ids=self._seen_ids_snapshot(),
             )
-        except OrcaBridgeError as exc:
-            if _is_terminal_gone_error(exc):
-                # The prompt may already be delivered: never resend; rebuild identity next time.
-                self._invalidate_identity()
-            raise
-        extracted = _extract_reply_from_check_result(
-            check_result, bot_name=self._bot_name, own_handle=handle
-        )
+            self._remember_message_ids(extract_message_ids(check_result))
+            if extracted:
+                break
         if not extracted:
             raise OrcaBridgeTimeoutError(
                 f"No reply message received from {self._bot_name} within "
@@ -1142,6 +1265,7 @@ class OrcaVoiceBridge:
                     "reply": reply_redaction.text,
                     "spoken_text": spoken_redaction.text,
                     "latency_ms": round(elapsed_ms, 3),
+                    "drained_stale_messages": drained_count,
                 },
             )
 

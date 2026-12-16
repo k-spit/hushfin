@@ -141,6 +141,8 @@ audio_cues = true                # Pure-stdlib 24 kHz audio state chimes
 redact_dictation = true          # Redact secrets via mcp-cordon before wl-copy
 audit_dictation_text = false     # Privacy default: log dictation metadata only (no text)
 desktop_notifications = false    # Opt-in best-effort notify-send on dictation copy
+duck_other_apps = false          # Opt-in: lower other apps' playback while a toggle key is active
+duck_level_percent = 15          # Integer 0 .. 90 (0 = silent but not muted)
 ```
 
 ##### The `Hushfin` terminal tab (bridge caller identity)
@@ -157,6 +159,34 @@ orca_bridge_worktree = "path:/path/to/an/orca/workspace"   # or "name:<display n
 ```
 
   List the available workspaces with `orca-ide worktree ps --json`. The value must be a non-empty string; omit the key to use the `active` default.
+
+##### Bridge mailbox behaviour (one prompt, one answer)
+
+Replies land in the mailbox of the bridge's Run, and a stray extra reply (for example NEXUS answering twice, or a late answer to a prompt that already timed out) must never be spoken for the *next* prompt — that would shift every later answer by one. The bridge therefore:
+
+1. **drains the mailbox before every `send`** with a plain, non-blocking consuming `orca-ide orchestration check --terminal <handle> --run <run> --json` (no `--wait`; it returns the oldest unread FIFO batch and marks it handled; repeated until empty) and remembers the drained message ids;
+2. keeps a **bounded in-process set of already seen/delivered message ids** (last 500) and never speaks a message whose id it has seen;
+3. accepts only messages that arrived after the prompt was sent: the `check --json` shape carries no timestamp or sequence (only `id`, `type`, `from`, `subject`, `body`), so freshness is guaranteed by the drain plus the seen-id set. If a wait batch only holds already-seen, own, or `worker_done`/`escalation` messages, the bridge keeps waiting within the same reply timeout instead of speaking them.
+
+Everything else is unchanged: terminal identity, selection rules (own-handle exclusion, `Re: … Hushfin voice prompt` preferred, `status` replies accepted, `worker_done`/`escalation` ignored), the 700-character spoken cap, redaction, stale-Run-only resend and cancel handling. A failing drain is non-fatal (it is audited, and the seen-id set still applies).
+
+#### Opt-in background-audio ducking (`duck_other_apps`)
+
+Music with vocals near the headset microphone can be transcribed into your prompt. With `duck_other_apps = true` Hushfin lowers other apps' **playback streams** while a toggle key is active and restores them exactly afterwards. It is **off by default** and uses only `pactl` (no new dependencies).
+
+```toml
+# ~/.config/hushfin/config.toml
+duck_other_apps = true
+duck_level_percent = 15    # integer 0..90; 0 = silent but not muted
+```
+
+- **What is touched:** only `sink-inputs` (other applications' playback streams), via `pactl set-sink-input-volume <index> <raw per-channel volumes>`. Each channel is set to `round(original * level / 100)`, which keeps the left/right balance. Streams already at or below the target are skipped. Streams that start while ducking is active (a new browser tab, for example) are ducked too: a small stoppable thread polls every ~0.5 s.
+- **What is never touched:** sink and source volumes, mute flags, default devices, any source (the microphone) and Hushfin's own audio. Cues and TTS are played by `pw-play` children of the daemon and are excluded by process tree (native PipeWire clients carry their pid on the owning client, so Hushfin resolves it via `pactl list clients`; if the pid is unavailable it falls back to the `pw-play`/`pw-cat` application name). Nothing is ever paused.
+- **When:** ducking starts right after the microphone-muted check passes and capture starts. In `DICTATE` mode it is restored as soon as capture stops (toggle again, `max_capture_seconds` auto-stop, cancel, error). In `NEXUS` mode it stays ducked through `PROCESSING` and `SPEAKING` so the spoken reply is easy to hear, and is restored when the turn ends (reply finished, interrupted, bridge error, cancel, `STOP`, shutdown/`SIGTERM`/`SIGINT`). A stale worker from an older turn can never restore or duck for a newer one. A hard cap restores everything after at most 300 s even if the state machine stalls.
+- **Exact restore:** the original raw volumes of every ducked stream are restored only if it is still the same stream (same index *and* client/binary/pid/serial identity) and its volume still equals what Hushfin set. If you changed the volume yourself meanwhile it is left alone; if the stream is gone it is ignored; one failing stream never stops the others.
+- **Crash recovery:** before the first change Hushfin writes a journal (original and target volumes plus stream identity) atomically to `$XDG_RUNTIME_DIR/hushfin/duck-state.json` (mode `0600` inside the `0700` runtime dir, `O_NOFOLLOW`). On daemon start, before serving, a leftover journal (after a crash or `kill -9`) is restored with the same identity/volume checks and then deleted, even if the option has since been turned off. A corrupt, world-readable or symlinked journal is never trusted: it is dropped without touching any volume.
+- **Fail open:** a missing or failing `pactl` is logged (redacted) in `last_error` and the audit log, never delays or blocks recording and never raises into the capture path. If the journal cannot be written safely, nothing is ducked.
+- **Visibility:** `hushfin doctor --json` reports `ducking.duck_other_apps`, `ducking.duck_level_percent` and `ducking.pactl_available`; the daemon `STATUS` extra reports `duck_other_apps` and `ducking_active`. `hushfin daemon --dry-run` never ducks.
 
 #### `systemd --user` Service Setup
 
