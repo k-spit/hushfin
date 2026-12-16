@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import stat
 import subprocess
 import sys
@@ -19,6 +20,7 @@ from hushfin.clipboard.wayland import (
 )
 from hushfin.orca.adapter import UnsafeOrcaBinaryError
 from hushfin.orca.bridge import (
+    BRIDGE_PROMPT_SUBJECT,
     MAX_SPEECH_CLEAN_INPUT_CHARS,
     MAX_SPOKEN_CHARS,
     SEEN_MESSAGE_ID_LIMIT,
@@ -45,6 +47,20 @@ def _make_fake_orca_ide(directory: Path, name: str = "orca-ide") -> Path:
     exe.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
     exe.chmod(0o755)
     return exe
+
+
+NONCE = "0a1b2c3d"
+# Fake `check` payloads are written with the fixed NONCE; the harnesses swap it for the nonce of the
+# prompt that was actually sent, exactly like a real `orchestration reply` echoes `Re: <subject>`.
+REPLY_SUBJECT = f"Re: Hushfin voice prompt [{NONCE}]"
+
+
+def _send_nonce(send_cmd: list[str]) -> str:
+    """Nonce embedded in the unique `--subject` of a `send` command (`<prefix> [<8 hex>]`)."""
+    subject = send_cmd[send_cmd.index("--subject") + 1]
+    match = re.fullmatch(rf"{re.escape(BRIDGE_PROMPT_SUBJECT)} \[([0-9a-f]{{8}})\]", subject)
+    assert match is not None, f"unexpected prompt subject: {subject!r}"
+    return match.group(1)
 
 
 HANDLE_A = "term_aaaaaaaa-0000-4000-8000-000000000001"
@@ -356,6 +372,7 @@ def test_bridge_full_lifecycle_redacted_body_file_permissions_keepalive_and_clea
     observed_body_contents: list[str] = []
     observed_body_modes: list[tuple[int, int]] = []
     fail_second_send_once = True
+    nonces: list[str] = []
 
     def _mock_runner(cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
         nonlocal run_creates, fail_second_send_once
@@ -377,6 +394,7 @@ def test_bridge_full_lifecycle_redacted_body_file_permissions_keepalive_and_clea
             assert "--to" in cmd and "bot:NEXUS" in cmd
             assert cmd[cmd.index("--from") + 1] == HANDLE_A
             assert "--type" in cmd and "question" in cmd
+            nonces.append(_send_nonce(cmd))
             body_idx = cmd.index("--body-file") + 1
             body_path = Path(cmd[body_idx])
             observed_body_paths.append(body_path)
@@ -427,16 +445,17 @@ def test_bridge_full_lifecycle_redacted_body_file_permissions_keepalive_and_clea
             "result": {
                 "Delivery": {
                     "id": "del_1",
-                    "messages": [{"body": reply_md}],
+                    "messages": [{"body": reply_md, "subject": REPLY_SUBJECT}],
                 }
             },
         }
+        envelope_text = json.dumps(envelope).replace(NONCE, nonces[-1])
         script = (
             "import json, sys\n"
             'sys.stderr.write(\'{"_keepalive": true}\\n\')\n'
             'sys.stdout.write(\'{"_keepalive": 1}\\n\')\n'
             'sys.stdout.write(\'{"_heartbeat": 2}\\n\')\n'
-            f"sys.stdout.write({json.dumps(json.dumps(envelope) + chr(10))})\n"
+            f"sys.stdout.write({json.dumps(envelope_text + chr(10))})\n"
         )
         return subprocess.Popen(
             [sys.executable, "-c", script],
@@ -621,7 +640,7 @@ def test_bridge_timeout_when_check_returns_empty_messages(tmp_path: Path) -> Non
     bridge = OrcaVoiceBridge(
         enabled=True,
         cli_path=str(fake_bin),
-        reply_timeout_s=5.0,
+        reply_timeout_s=1.0,
         runner=_with_terminals(_runner),
         popen_factory=_empty_check_popen,
     )
@@ -733,7 +752,7 @@ def test_extract_reply_real_54_message_batch_sender_and_noise_filtering() -> Non
             "id": "msg_50",
             "type": "reply",
             "from": "bot:NEXUS",
-            "subject": "Earlier reply",
+            "subject": REPLY_SUBJECT,
             "body": "Earlier NEXUS reply.",
             "priority": "normal",
             "payload": {},
@@ -744,7 +763,7 @@ def test_extract_reply_real_54_message_batch_sender_and_noise_filtering() -> Non
             "id": "msg_51",
             "type": "reply",
             "from": "bot:NEXUS",
-            "subject": "Newest reply",
+            "subject": REPLY_SUBJECT,
             "body": "Newest NEXUS reply.",
             "priority": "normal",
             "payload": {},
@@ -775,8 +794,13 @@ def test_extract_reply_real_54_message_batch_sender_and_noise_filtering() -> Non
     assert len(messages) == 54
 
     envelope_result = {"messages": messages}
-    selected = _extract_reply_from_check_result(envelope_result, bot_name="NEXUS")
+    selected = _extract_reply_from_check_result(envelope_result, bot_name="NEXUS", nonce=NONCE)
     assert selected == "Newest NEXUS reply."
+    # Without the nonce in a `Re:` subject nothing in this batch is an answer to the prompt.
+    assert (
+        _extract_reply_from_check_result(envelope_result, bot_name="NEXUS", nonce="ffffffff")
+        is None
+    )
 
     # Case-insensitive `from_handle` matching also works.
     handle_result = {
@@ -785,18 +809,18 @@ def test_extract_reply_real_54_message_batch_sender_and_noise_filtering() -> Non
                 "id": "m1",
                 "type": "reply",
                 "from_handle": "bot:nexus",
-                "subject": "Reply",
+                "subject": REPLY_SUBJECT,
                 "body": "Matched via from_handle.",
                 "priority": "normal",
                 "payload": {},
             }
         ]
     }
-    assert _extract_reply_from_check_result(handle_result, bot_name="NEXUS") == (
-        "Matched via from_handle."
-    )
+    assert _extract_reply_from_check_result(
+        handle_result, bot_name="NEXUS", nonce=NONCE
+    ) == ("Matched via from_handle.")
 
-    # Fallback when no message matches bot sender: newest question/reply/handoff only.
+    # No fallback when nothing carries the nonce: newest question/reply/handoff is NOT accepted.
     fallback_messages = [
         {
             "id": "f1",
@@ -835,9 +859,13 @@ def test_extract_reply_real_54_message_batch_sender_and_noise_filtering() -> Non
             "payload": {},
         },
     ]
-    assert _extract_reply_from_check_result(
-        {"messages": fallback_messages}, bot_name="NEXUS"
-    ) == "Newest handoff."
+    # There is NO fallback to other message types: without a nonce-carrying `Re:` it is None.
+    assert (
+        _extract_reply_from_check_result(
+            {"messages": fallback_messages}, bot_name="NEXUS", nonce=NONCE
+        )
+        is None
+    )
 
     # Lifecycle-noise-only batch returns None (never speaks worker_done/escalation).
     noise_only = [
@@ -860,7 +888,10 @@ def test_extract_reply_real_54_message_batch_sender_and_noise_filtering() -> Non
             "payload": {},
         },
     ]
-    assert _extract_reply_from_check_result({"messages": noise_only}, bot_name="NEXUS") is None
+    assert (
+        _extract_reply_from_check_result({"messages": noise_only}, bot_name="NEXUS", nonce=NONCE)
+        is None
+    )
 
 
 def test_bridge_spoken_cap_and_full_reply_in_audit_only(tmp_path: Path) -> None:
@@ -894,7 +925,7 @@ def test_bridge_spoken_cap_and_full_reply_in_audit_only(tmp_path: Path) -> None:
             "id": "reply_54",
             "type": "reply",
             "from": "bot:NEXUS",
-            "subject": "Re: Hushfin voice prompt",
+            "subject": REPLY_SUBJECT,
             "body": long_reply,
             "priority": "normal",
             "payload": {},
@@ -903,6 +934,8 @@ def test_bridge_spoken_cap_and_full_reply_in_audit_only(tmp_path: Path) -> None:
 
     def _runner(cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
         del timeout
+        if cmd[1:3] == ["orchestration", "send"]:
+            sent_nonces.append(_send_nonce(cmd))
         if cmd[1:3] == ["orchestration", "run-create"]:
             return subprocess.CompletedProcess(
                 cmd, 0, stdout=json.dumps({"ok": True, "result": {"run_id": "run_cap"}}), stderr=""
@@ -912,6 +945,7 @@ def test_bridge_spoken_cap_and_full_reply_in_audit_only(tmp_path: Path) -> None:
         )
 
     waits = 0
+    sent_nonces: list[str] = []
 
     def _popen(cmd: list[str]) -> subprocess.Popen[str]:
         nonlocal waits
@@ -919,7 +953,7 @@ def test_bridge_spoken_cap_and_full_reply_in_audit_only(tmp_path: Path) -> None:
         waits += 1
         payload = json.dumps(
             _with_unique_ids({"ok": True, "result": {"messages": batch}}, waits)
-        )
+        ).replace(NONCE, sent_nonces[-1])
         return subprocess.Popen(
             [sys.executable, "-c", f"print({payload!r})"],
             stdout=subprocess.PIPE,
@@ -977,6 +1011,7 @@ def test_bridge_no_duplicate_resend_on_non_stale_errors(tmp_path: Path) -> None:
     run_creates = 0
     send_calls = 0
     send_mode = "ok"
+    dup_nonces: list[str] = []
 
     def _runner(cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
         nonlocal run_creates, send_calls
@@ -990,6 +1025,7 @@ def test_bridge_no_duplicate_resend_on_non_stale_errors(tmp_path: Path) -> None:
             )
         if cmd[1:3] == ["orchestration", "send"]:
             send_calls += 1
+            dup_nonces.append(_send_nonce(cmd))
             if send_mode == "ok":
                 return subprocess.CompletedProcess(
                     cmd, 0, stdout=json.dumps({"ok": True, "result": {"sent": True}}), stderr=""
@@ -1048,7 +1084,7 @@ def test_bridge_no_duplicate_resend_on_non_stale_errors(tmp_path: Path) -> None:
                                 "id": "m1",
                                 "type": "reply",
                                 "from": "bot:NEXUS",
-                                "subject": "ok",
+                                "subject": REPLY_SUBJECT,
                                 "body": "All good.",
                                 "priority": "normal",
                                 "payload": {},
@@ -1058,7 +1094,7 @@ def test_bridge_no_duplicate_resend_on_non_stale_errors(tmp_path: Path) -> None:
                 },
                 waits,
             )
-        )
+        ).replace(NONCE, dup_nonces[-1])
         return subprocess.Popen(
             [sys.executable, "-c", f"print({payload!r})"],
             stdout=subprocess.PIPE,
@@ -1195,8 +1231,10 @@ class _BridgeHarness:
         terminals: FakeOrcaTerminals,
         *,
         worktree: str | None = None,
+        reply_timeout_s: float = 90.0,
     ) -> None:
         self.fake_bin = _make_fake_orca_ide(tmp_path / "bin")
+        self.nonces: list[str] = []
         self.terminals = terminals
         self.run_creates: list[list[str]] = []
         self.sends: list[list[str]] = []
@@ -1223,7 +1261,7 @@ class _BridgeHarness:
                         "id": "m1",
                         "type": "reply",
                         "from": "bot:NEXUS",
-                        "subject": "Re",
+                        "subject": REPLY_SUBJECT,
                         "body": "All good.",
                         "payload": {},
                     }
@@ -1236,6 +1274,7 @@ class _BridgeHarness:
             runner=terminals.wrap(self._runner),
             popen_factory=self._popen,
             worktree=worktree,
+            reply_timeout_s=reply_timeout_s,
         )
 
     def _runner(self, cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
@@ -1249,6 +1288,7 @@ class _BridgeHarness:
             return _ok(cmd, {"runId": f"run_{len(self.run_creates)}", "objective": "x"})
         if cmd[1:3] == ["orchestration", "send"]:
             self.sends.append(cmd)
+            self.nonces.append(_send_nonce(cmd))
             self.events.append("send")
             hooked = self.send_hook(cmd)
             if hooked is not None:
@@ -1271,6 +1311,7 @@ class _BridgeHarness:
             payload = json.dumps(self.wait_queue.pop(0))
         else:
             payload = json.dumps(_with_unique_ids(self.check_payload, self._waits))
+        payload = payload.replace(NONCE, self.nonces[-1])
         return subprocess.Popen(
             [sys.executable, "-c", f"print({payload!r})"],
             stdout=subprocess.PIPE,
@@ -1569,7 +1610,7 @@ def _observed_batch() -> list[dict[str, object]]:
             "msg_79b98936b024",
             "status",
             NEXUS_SESSION,
-            "Re: Hushfin voice prompt",
+            REPLY_SUBJECT,
             "NEXUS is waiting on two review items.",
         ),
         _msg("m5", "worker_done", "worker:codex", "Finished again", "Late worker noise."),
@@ -1580,76 +1621,73 @@ def _observed_batch() -> list[dict[str, object]]:
 def test_extract_reply_accepts_observed_status_reply_from_session_id_sender() -> None:
     result = {"messages": _observed_batch()}
     selected = _extract_reply_from_check_result(
-        result, bot_name="NEXUS", own_handle=OWN_HANDLE
+        result, bot_name="NEXUS", own_handle=OWN_HANDLE, nonce=NONCE
     )
     assert selected == "NEXUS is waiting on two review items."
 
     # A lone observed reply (exact check --json shape) is also accepted.
     lone = {"messages": [_observed_batch()[3]]}
-    assert _extract_reply_from_check_result(lone, bot_name="NEXUS", own_handle=OWN_HANDLE) == (
-        "NEXUS is waiting on two review items."
-    )
+    assert _extract_reply_from_check_result(
+        lone, bot_name="NEXUS", own_handle=OWN_HANDLE, nonce=NONCE
+    ) == ("NEXUS is waiting on two review items.")
 
 
 def test_extract_reply_excludes_own_terminal_messages() -> None:
-    own_only = {"messages": [_msg("o1", "status", OWN_HANDLE, "Re: Hushfin voice prompt", "Echo.")]}
-    assert _extract_reply_from_check_result(own_only, own_handle=OWN_HANDLE) is None
+    own_only = {"messages": [_msg("o1", "status", OWN_HANDLE, REPLY_SUBJECT, "Echo.")]}
+    assert _extract_reply_from_check_result(own_only, own_handle=OWN_HANDLE, nonce=NONCE) is None
     # Without knowing our handle the same message would be a candidate.
-    assert _extract_reply_from_check_result(own_only) == "Echo."
+    assert _extract_reply_from_check_result(own_only, nonce=NONCE) == "Echo."
 
     noise_and_own = {"messages": _observed_batch()[:3] + _observed_batch()[4:]}
     assert (
-        _extract_reply_from_check_result(noise_and_own, bot_name="NEXUS", own_handle=OWN_HANDLE)
+        _extract_reply_from_check_result(
+            noise_and_own, bot_name="NEXUS", own_handle=OWN_HANDLE, nonce=NONCE
+        )
         is None
     )
 
 
-def test_extract_reply_subject_tier_beats_newer_non_reply_messages() -> None:
-    messages = [
-        _msg("a", "status", NEXUS_SESSION, "re: HUSHFIN VOICE PROMPT", "The real answer."),
+def test_extract_reply_requires_re_prefix_and_the_exact_nonce_and_has_no_fallback() -> None:
+    def _pick(*messages: dict[str, object], nonce: str = NONCE) -> str | None:
+        return _extract_reply_from_check_result(
+            {"messages": list(messages)}, bot_name="NEXUS", own_handle=OWN_HANDLE, nonce=nonce
+        )
+
+    answer = _msg("a", "status", NEXUS_SESSION, f"re: hushfin VOICE prompt [{NONCE}]", "Answer.")
+    assert _pick(answer) == "Answer."  # `Re:` and the subject text are case-insensitive
+
+    # Newer messages that are NOT answers to this prompt never win over the answer.
+    wrong = [
         _msg("b", "status", "worker:other", "Unrelated status", "Newer unrelated status."),
         _msg("c", "handoff", "bot:NEXUS", "Heads up", "Newer bot handoff."),
+        _msg("d", "status", NEXUS_SESSION, "Re: Hushfin voice prompt", "Re: but no nonce."),
+        _msg("e", "status", NEXUS_SESSION, "Re: Hushfin voice prompt [deadbeef]", "Other nonce."),
+        _msg("f", "status", NEXUS_SESSION, f"Hushfin voice prompt [{NONCE}]", "No Re: prefix."),
+        _msg("g", "status", NEXUS_SESSION, f"Fwd: Re: Hushfin voice prompt [{NONCE}]", "Fwd."),
     ]
-    assert _extract_reply_from_check_result(
-        {"messages": messages}, bot_name="NEXUS", own_handle=OWN_HANDLE
-    ) == "The real answer."
+    assert _pick(answer, *wrong) == "Answer."
+    # ... and with only wrong messages there is NO fallback: the result is None (=> timeout).
+    assert _pick(*wrong) is None
+    assert _pick(answer, nonce="ffffffff") is None
+    assert _pick(answer, nonce="") is None
 
-    # Newest Re: message wins among several.
-    messages.append(
-        _msg("d", "status", NEXUS_SESSION, "Re: Hushfin voice prompt", "Newest answer.")
-    )
-    assert _extract_reply_from_check_result(
-        {"messages": messages}, own_handle=OWN_HANDLE
-    ) == "Newest answer."
+    # Lifecycle messages are ignored even if they carry the nonce.
+    for noise_type in ("worker_done", "escalation"):
+        assert _pick(_msg("n", noise_type, "worker:x", REPLY_SUBJECT, "Noise.")) is None
 
-    # `Re:` alone, or our subject without `Re:`, does not form the subject tier.
+    # Newest nonce-matching answer wins; the bot name is only a tie-breaker between matches.
+    older = _msg("h", "status", "bot:NEXUS", REPLY_SUBJECT, "Older bot answer.")
+    newer = _msg("i", "status", NEXUS_SESSION, REPLY_SUBJECT, "Newer session answer.")
+    assert _extract_reply_from_check_result(
+        {"messages": [older, newer]}, own_handle=OWN_HANDLE, nonce=NONCE
+    ) == "Newer session answer."
+    assert _pick(older, newer) == "Older bot answer."
+    assert _pick(newer) == "Newer session answer."  # bot name is never required
+
+    # `Re:` alone, or our subject without `Re:`, is not a reply subject.
     assert not _is_reply_subject("Re: something else")
     assert not _is_reply_subject("Hushfin voice prompt")
     assert _is_reply_subject("  RE: Hushfin voice prompt ")
-
-
-def test_extract_reply_fallback_accepts_status_but_not_worker_noise_and_prefers_bot() -> None:
-    # No `Re:` subject: newest non-own, non-lifecycle message wins; status IS accepted.
-    only_status = [
-        _msg("a", "worker_done", "worker:x", "Done", "Noise."),
-        _msg("b", "status", NEXUS_SESSION, "Answer without prefix", "Plain status answer."),
-        _msg("c", "escalation", "worker:y", "Esc", "Noise."),
-    ]
-    assert _extract_reply_from_check_result(
-        {"messages": only_status}, bot_name="NEXUS", own_handle=OWN_HANDLE
-    ) == "Plain status answer."
-
-    # Bot-name match is a preference within the tier, never a requirement.
-    mixed = [
-        _msg("a", "reply", "bot:NEXUS", "Topic", "Bot answer."),
-        _msg("b", "status", NEXUS_SESSION, "Topic", "Session answer."),
-    ]
-    assert _extract_reply_from_check_result(
-        {"messages": mixed}, bot_name="NEXUS", own_handle=OWN_HANDLE
-    ) == "Bot answer."
-    assert _extract_reply_from_check_result(
-        {"messages": mixed[1:]}, bot_name="NEXUS", own_handle=OWN_HANDLE
-    ) == "Session answer."
 
 
 def test_bridge_end_to_end_with_observed_status_reply_caps_and_redacts(tmp_path: Path) -> None:
@@ -1662,7 +1700,7 @@ def test_bridge_end_to_end_with_observed_status_reply_caps_and_redacts(tmp_path:
     h = _BridgeHarness(tmp_path, terminals)
     batch = _observed_batch()
     batch[3] = _msg(
-        "msg_79b98936b024", "status", NEXUS_SESSION, "Re: Hushfin voice prompt", long_body
+        "msg_79b98936b024", "status", NEXUS_SESSION, REPLY_SUBJECT, long_body
     )
     h.check_payload = {"ok": True, "result": {"messages": batch}}
 
@@ -1686,7 +1724,7 @@ def test_bridge_end_to_end_with_observed_status_reply_caps_and_redacts(tmp_path:
 
 def _reply(msg_id: str, body: str) -> dict[str, object]:
     """Exact observed shape of a NEXUS answer (`orchestration reply` => type status)."""
-    return _msg(msg_id, "status", NEXUS_SESSION, "Re: Hushfin voice prompt", body)
+    return _msg(msg_id, "status", NEXUS_SESSION, REPLY_SUBJECT, body)
 
 
 def _wait_result(*messages: dict[str, object]) -> dict[str, object]:
@@ -1786,9 +1824,10 @@ def test_bridge_waits_on_when_a_batch_only_holds_seen_or_noise_messages(tmp_path
 
 
 def test_bridge_times_out_instead_of_speaking_only_stale_messages(tmp_path: Path) -> None:
-    h = _BridgeHarness(tmp_path, FakeOrcaTerminals())
+    h = _BridgeHarness(tmp_path, FakeOrcaTerminals(), reply_timeout_s=1.0)
     h.mailbox_batches = [[_reply("msg_d0", "Stale.")]]
-    h.wait_queue = [_wait_result(_reply("msg_d0", "Stale."))] * 6
+    h.wait_queue = [_wait_result(_reply("msg_d0", "Stale."))]
+    h.check_payload = _wait_result()  # nothing else ever arrives
     with pytest.raises(OrcaBridgeTimeoutError, match="No reply message"):
         h.bridge.send_prompt("Hello?")
 
@@ -1822,16 +1861,155 @@ def test_extract_reply_ignores_seen_ids_and_message_ids_are_collected() -> None:
     batch = {"messages": [_reply("msg_old", "Old answer."), _reply("msg_new", "New answer.")]}
     assert extract_message_ids(batch) == ["msg_old", "msg_new"]
     assert (
-        _extract_reply_from_check_result(batch, own_handle=OWN_HANDLE, ignore_ids={"msg_new"})
+        _extract_reply_from_check_result(
+            batch, own_handle=OWN_HANDLE, ignore_ids={"msg_new"}, nonce=NONCE
+        )
         == "Old answer."
     )
     assert (
         _extract_reply_from_check_result(
-            batch, own_handle=OWN_HANDLE, ignore_ids={"msg_old", "msg_new"}
+            batch, own_handle=OWN_HANDLE, ignore_ids={"msg_old", "msg_new"}, nonce=NONCE
         )
         is None
     )
     # Real `Delivery` envelope shape (single message, no top-level `messages`).
     delivery = {"Delivery": {"id": "del_1", "messages": [_reply("msg_x", "Via delivery.")]}}
     assert extract_message_ids(delivery) == ["msg_x"]
-    assert _extract_reply_from_check_result(delivery, ignore_ids={"msg_x"}) is None
+    assert (
+        _extract_reply_from_check_result(delivery, ignore_ids={"msg_x"}, nonce=NONCE) is None
+    )
+    assert _extract_reply_from_check_result(delivery, nonce=NONCE) == "Via delivery."
+
+
+# ---------------------------------------------------------------------------
+# 6. Per-prompt nonce: only `Re: <this prompt's subject>` is the answer
+# ---------------------------------------------------------------------------
+
+STRAY_NONCE = "deadbeef"
+
+
+def _stray(msg_id: str, body: str, nonce: str = STRAY_NONCE) -> dict[str, object]:
+    """A late reply to some EARLIER prompt (subject carries that prompt's nonce)."""
+    return _msg(msg_id, "status", NEXUS_SESSION, f"Re: Hushfin voice prompt [{nonce}]", body)
+
+
+def test_every_prompt_is_sent_with_a_unique_nonce_subject(tmp_path: Path) -> None:
+    h = _BridgeHarness(tmp_path, FakeOrcaTerminals())
+    for i in range(3):
+        h.bridge.send_prompt(f"Question {i}")
+    subjects = [_flag(c, "--subject") for c in h.sends]
+    assert len(set(subjects)) == 3
+    assert all(re.fullmatch(r"Hushfin voice prompt \[[0-9a-f]{8}\]", sub) for sub in subjects)
+    assert all(sub.startswith(BRIDGE_PROMPT_SUBJECT) for sub in subjects)
+    assert h.nonces == [sub[-9:-1] for sub in subjects]
+
+
+def test_stray_reply_arriving_after_the_drain_in_the_same_wait_batch_is_ignored(
+    tmp_path: Path,
+) -> None:
+    """(a) A stray reply of prompt N must not be spoken for prompt N+1."""
+    h = _BridgeHarness(tmp_path, FakeOrcaTerminals())
+    h.wait_queue = [_wait_result(_reply("msg_n1", "Answer to prompt N."))]
+    assert h.bridge.send_prompt("Prompt N").raw_reply == "Answer to prompt N."
+
+    # Prompt N+1: one stray (from N) is already in the mailbox and gets drained ...
+    h.mailbox_batches = [[_stray("msg_stray_pre", "Stray from N, before the drain.")]]
+    # ... another one lands AFTER the drain, inside the same `check --wait` batch as the real
+    # answer, and is even the newest message of that batch.
+    h.wait_queue = [
+        _wait_result(
+            _reply("msg_n2", "Answer to prompt N+1."),
+            _stray("msg_stray_late", "Stray from N, after the drain."),
+        )
+    ]
+    second = h.bridge.send_prompt("Prompt N+1")
+    assert second.raw_reply == "Answer to prompt N+1."
+    assert "Stray" not in second.spoken_text
+
+    # Only strays arrive in a batch: they are consumed but never spoken; the real answer follows.
+    h.wait_queue = [
+        _wait_result(_stray("msg_stray_a", "Late duplicate one.")),
+        _wait_result(_stray("msg_stray_b", "Late duplicate two.", nonce="cafef00d")),
+        _wait_result(_reply("msg_n3", "Answer to prompt N+2.")),
+    ]
+    third = h.bridge.send_prompt("Prompt N+2")
+    assert third.raw_reply == "Answer to prompt N+2."
+
+
+def test_reply_without_or_with_another_nonce_is_never_spoken_and_times_out(
+    tmp_path: Path,
+) -> None:
+    """(b) A missing reply ends in the normal timeout error, never in a wrong spoken answer."""
+    h = _BridgeHarness(tmp_path, FakeOrcaTerminals(), reply_timeout_s=1.0)
+    h.check_payload = _wait_result()
+    h.wait_queue = [
+        _wait_result(_msg("w1", "status", NEXUS_SESSION, "Re: Hushfin voice prompt", "No nonce.")),
+        _wait_result(_stray("w2", "Another nonce.")),
+        _wait_result(_msg("w3", "status", NEXUS_SESSION, "Something else", "Unrelated status.")),
+        _wait_result(_msg("w4", "reply", "bot:NEXUS", "Topic", "Newest bot handoff-ish.")),
+        _wait_result(
+            _msg("w5", "status", NEXUS_SESSION, f"Hushfin voice prompt [{NONCE}]", "No Re:.")
+        ),
+    ]
+    with pytest.raises(OrcaBridgeTimeoutError, match="No reply message"):
+        h.bridge.send_prompt("Hello?")
+    assert h.wait_queue == [], "every non-matching batch was consumed and re-waited on"
+
+
+def test_two_prompts_in_a_row_use_different_nonces_and_never_cross_answers(
+    tmp_path: Path,
+) -> None:
+    """(c) Prompt 2's reply (with prompt 1's nonce attached to a leftover) cannot be mixed up."""
+    h = _BridgeHarness(tmp_path, FakeOrcaTerminals())
+    h.wait_queue = [_wait_result(_reply("msg_r1", "Answer one."))]
+    first = h.bridge.send_prompt("First")
+    first_nonce = h.nonces[-1]
+    assert first.raw_reply == "Answer one."
+
+    # A duplicate reply to prompt 1 (carrying prompt 1's REAL nonce) shows up during prompt 2.
+    stray_for_first = _stray("msg_r1_dup", "Answer one, again.", nonce=first_nonce)
+    h.wait_queue = [_wait_result(stray_for_first, _reply("msg_r2", "Answer two."))]
+    second = h.bridge.send_prompt("Second")
+    second_nonce = h.nonces[-1]
+    assert second.raw_reply == "Answer two."
+    assert first_nonce != second_nonce
+
+    h.wait_queue = [_wait_result(_reply("msg_r3", "Answer three."))]
+    assert h.bridge.send_prompt("Third").raw_reply == "Answer three."
+    assert len({*h.nonces}) == 3
+
+
+def test_resend_after_rejected_identity_keeps_the_same_nonce(tmp_path: Path) -> None:
+    terminals = FakeOrcaTerminals()
+    h = _BridgeHarness(tmp_path, terminals)
+    h.bridge.send_prompt("Prime")
+    terminals.terminals.clear()
+    gone_once = [True]
+
+    def _send_hook(cmd: list[str]) -> subprocess.CompletedProcess[str] | None:
+        if _flag(cmd, "--from") == HANDLE_A and gone_once:
+            gone_once.clear()
+            return _err(cmd, "stable_pane_required", "no stable pane identity")
+        return None
+
+    h.send_hook = _send_hook
+    reply = h.bridge.send_prompt("After terminal closed")
+    assert reply.raw_reply == "All good."
+    assert h.nonces[-1] == h.nonces[-2]  # the retry of the same prompt stays correlated
+    assert _flag(h.sends[-1], "--subject") == _flag(h.sends[-2], "--subject")
+
+
+def test_audit_logs_the_nonce_and_nothing_more_about_correlation(tmp_path: Path) -> None:
+    terminals = FakeOrcaTerminals()
+    h = _BridgeHarness(tmp_path, terminals)
+    audit = AuditLogger(tmp_path / "audit", redactor=HushfinRedactor(force_fallback=True))
+    h.bridge._audit = audit
+    h.bridge.send_prompt("Hello")
+    events = [
+        json.loads(line)
+        for line in audit.log_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    payload = events[-1]["payload"]
+    assert payload["nonce"] == h.nonces[-1]
+    assert "subject" not in payload

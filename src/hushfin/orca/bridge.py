@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import secrets
 import shutil
 import stat
 import subprocess
@@ -55,8 +56,9 @@ BRIDGE_PROMPT_SUBJECT = "Hushfin voice prompt"
 SEEN_MESSAGE_ID_LIMIT = 500
 # A consuming `check` returns one FIFO batch; drain at most this many batches before each send.
 _DRAIN_MAX_BATCHES = 5
-# Re-wait (within the overall reply deadline) when a batch held nothing speakable/new.
-_REWAIT_MAX_ATTEMPTS = 4
+# Re-wait (until the overall reply deadline) when a batch held no reply to THIS prompt.
+_REWAIT_MIN_REMAINING_S = 0.25
+_REWAIT_BACKOFF_S = 0.05
 # The bridge Run is dedicated to this bridge. `orchestration reply` always yields type `status`,
 # so only worker lifecycle messages are excluded from reply candidates.
 _NOISE_MESSAGE_TYPES: frozenset[str] = frozenset({"worker_done", "escalation"})
@@ -491,9 +493,27 @@ def _sender_matches_bot(sender: str, bot_name: str) -> bool:
     return sender_norm == f"bot:{bot_norm}" or bot_norm in sender_norm
 
 
+def new_prompt_nonce() -> str:
+    """Return a fresh per-prompt correlation nonce (8 hex chars)."""
+    return secrets.token_hex(4)
+
+
+def prompt_subject(nonce: str) -> str:
+    """Unique subject of one prompt; `orchestration reply` answers with `Re: <this subject>`."""
+    return f"{BRIDGE_PROMPT_SUBJECT} [{nonce}]"
+
+
 def _is_reply_subject(subject: str) -> bool:
     subj = subject.strip().lower()
     return subj.startswith("re:") and BRIDGE_PROMPT_SUBJECT.lower() in subj
+
+
+def _is_reply_to_prompt(subject: str, nonce: str) -> bool:
+    """True only for `Re: ...` subjects that carry this prompt's exact nonce."""
+    if not nonce:
+        return False
+    subj = subject.strip().lower()
+    return subj.startswith("re:") and nonce.lower() in subj
 
 
 def _collect_check_entries(result: dict[str, Any]) -> list[Any]:
@@ -547,31 +567,37 @@ def extract_message_ids(result: dict[str, Any]) -> list[str]:
 def _extract_reply_from_check_result(
     result: dict[str, Any],
     *,
+    nonce: str,
     bot_name: str | None = None,
     own_handle: str | None = None,
     ignore_ids: Collection[str] | None = None,
 ) -> str | None:
-    """Select the single newest relevant reply from `orchestration check --wait --json` output.
+    """Select the reply to THIS prompt from `orchestration check --wait --json` output.
 
-    The bridge Run is dedicated to this bridge, so any message not sent by our own terminal handle
-    is a candidate. Selection (always a single message, never the whole batch):
+    `orchestration reply --id <msg>` always answers with subject `Re: <original subject>`, and
+    every prompt is sent with a unique subject carrying `nonce`. Therefore only a message whose
+    subject starts with `Re:` (case-insensitive) and contains the exact nonce is an answer; there
+    is deliberately no fallback to other messages, so a missing reply ends in the normal timeout
+    error and never in a wrong spoken answer.
 
-    1. newest non-own message whose subject is `Re: ...Hushfin voice prompt...`;
-    2. otherwise the newest non-own message whose type is not `worker_done`/`escalation`
-       (`orchestration reply` yields type `status`, which is therefore accepted).
-
-    Within a tier a sender matching `bot_name` is preferred, never required. Messages whose id is
-    in `ignore_ids` (already drained or delivered) are never selected.
+    Excluded: our own terminal's messages and ids in `ignore_ids` (already drained/delivered).
+    The newest matching message wins; a sender matching `bot_name` is only a tie-breaker between
+    several nonce-matching messages.
     """
-    candidates = _collect_check_entries(result)
     ignored = ignore_ids if ignore_ids is not None else ()
-
     own = own_handle.strip() if own_handle else ""
-    parsed_entries: list[tuple[str, str, str, str]] = []
-    skipped_seen = False
-    for entry in candidates:
+    entries: list[Any] = _collect_check_entries(result)
+    if not entries:
+        # A lone message object instead of a list.
+        entries = [result]
+
+    matches: list[tuple[str, str]] = []
+    for entry in entries:
         if ignored and _extract_message_id(entry) in ignored:
-            skipped_seen = True
+            continue
+        if _extract_message_type(entry) in _NOISE_MESSAGE_TYPES:
+            continue
+        if not _is_reply_to_prompt(_extract_message_subject(entry), nonce):
             continue
         text = _extract_message_text(entry)
         if not text:
@@ -579,33 +605,16 @@ def _extract_reply_from_check_result(
         sender = _extract_message_sender(entry)
         if own and sender == own:
             continue
-        parsed_entries.append(
-            (sender, _extract_message_type(entry), _extract_message_subject(entry), text)
-        )
+        matches.append((sender, text))
 
-    if parsed_entries:
-        tiers = (
-            [e for e in reversed(parsed_entries) if _is_reply_subject(e[2])],
-            [e for e in reversed(parsed_entries) if e[1] not in _NOISE_MESSAGE_TYPES],
-        )
-        for tier in tiers:
-            if not tier:
-                continue
-            if bot_name:
-                for sender, _msg_type, _subject, text in tier:
-                    if _sender_matches_bot(sender, bot_name):
-                        return text
-            return tier[0][3]
+    if not matches:
         return None
-
-    if candidates or skipped_seen:
-        # Every candidate was our own message, already seen, or empty: nothing to speak.
-        return None
-
-    if _extract_message_type(result) in _NOISE_MESSAGE_TYPES:
-        return None
-    direct = _extract_message_text(result)
-    return direct if direct else None
+    newest_first = list(reversed(matches))
+    if bot_name:
+        for sender, text in newest_first:
+            if _sender_matches_bot(sender, bot_name):
+                return text
+    return newest_first[0][1]
 
 
 def _default_run_command(args: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
@@ -996,7 +1005,7 @@ class OrcaVoiceBridge:
         shutil.rmtree(temp_dir, ignore_errors=True)
 
     def _send_to_run(
-        self, binary: str, run_id: str, handle: str, body_path: Path
+        self, binary: str, run_id: str, handle: str, body_path: Path, subject: str
     ) -> dict[str, Any]:
         cmd = [
             binary,
@@ -1011,7 +1020,7 @@ class OrcaVoiceBridge:
             "--type",
             "question",
             "--subject",
-            BRIDGE_PROMPT_SUBJECT,
+            subject,
             "--body-file",
             str(body_path),
             "--json",
@@ -1176,21 +1185,26 @@ class OrcaVoiceBridge:
         # be mistaken for the answer to this one.
         drained_count = self._drain_mailbox(binary, handle, run_id)
 
+        # A reply is only accepted for this exact prompt: unique subject per prompt (retries of
+        # the same prompt reuse it, so a resend after a rejected identity stays correlated).
+        nonce = new_prompt_nonce()
+        subject = prompt_subject(nonce)
+
         temp_dir, body_path = self._write_private_body_file(safe_prompt)
         try:
             try:
-                self._send_to_run(binary, run_id, handle, body_path)
+                self._send_to_run(binary, run_id, handle, body_path, subject)
             except OrcaBridgeError as exc:
                 if _is_terminal_gone_error(exc):
                     # Orca explicitly rejected our caller identity (nothing delivered): recreate
                     # the terminal and its Run once, then resend exactly once.
                     handle = self._ensure_terminal_handle(binary, force_new=True)
                     run_id = self._ensure_run_id(binary, handle, force_new=True)
-                    self._send_to_run(binary, run_id, handle, body_path)
+                    self._send_to_run(binary, run_id, handle, body_path, subject)
                 elif had_cached_run and _is_stale_run_error(exc):
                     # Cached Run was explicitly reported missing/closed/unknown; recreate once.
                     run_id = self._ensure_run_id(binary, handle, force_new=True)
-                    self._send_to_run(binary, run_id, handle, body_path)
+                    self._send_to_run(binary, run_id, handle, body_path, subject)
                 else:
                     raise
         finally:
@@ -1201,10 +1215,16 @@ class OrcaVoiceBridge:
 
         extracted: str | None = None
         reply_deadline = time.monotonic() + self._reply_timeout_s
-        for attempt in range(1 + _REWAIT_MAX_ATTEMPTS):
+        attempt = 0
+        while True:
             remaining = reply_deadline - time.monotonic()
-            if attempt > 0 and remaining < 1.0:
-                break
+            if attempt > 0:
+                if remaining < _REWAIT_MIN_REMAINING_S:
+                    break
+                if cancel_event is not None:
+                    cancel_event.wait(_REWAIT_BACKOFF_S)
+                else:
+                    time.sleep(_REWAIT_BACKOFF_S)
             try:
                 check_result = self._wait_for_reply(
                     binary,
@@ -1213,6 +1233,7 @@ class OrcaVoiceBridge:
                     cancel_event=cancel_event,
                     timeout_s=remaining if attempt > 0 else None,
                 )
+                attempt += 1
             except OrcaBridgeError as exc:
                 if _is_terminal_gone_error(exc):
                     # The prompt may already be delivered: never resend; rebuild identity next time.
@@ -1225,6 +1246,7 @@ class OrcaVoiceBridge:
                 bot_name=self._bot_name,
                 own_handle=handle,
                 ignore_ids=self._seen_ids_snapshot(),
+                nonce=nonce,
             )
             self._remember_message_ids(extract_message_ids(check_result))
             if extracted:
@@ -1261,6 +1283,7 @@ class OrcaVoiceBridge:
                     "run_id": run_id,
                     "bot_name": self._bot_name,
                     "language": language,
+                    "nonce": nonce,
                     "prompt": safe_prompt,
                     "reply": reply_redaction.text,
                     "spoken_text": spoken_redaction.text,
