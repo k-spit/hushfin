@@ -11,14 +11,19 @@ import re
 import struct
 import sys
 import threading
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from hushfin.interfaces import (
     DEFAULT_KARTOFFEL_VOICE as DEFAULT_KARTOFFEL_VOICE,
 )
-from hushfin.interfaces import PcmChunk
+from hushfin.interfaces import (
+    DEFAULT_PIPER_EN_VOICE as DEFAULT_PIPER_EN_VOICE,
+)
+from hushfin.interfaces import LanguageCode, PcmChunk, SpokenLanguage, TtsProvider
+from hushfin.voice.lang import detect_spoken_language
 
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
 _KARTOFFEL_IMPORT_LOCK = threading.Lock()
@@ -72,6 +77,7 @@ class LocalOnnxTts:
         self._model_path = Path(model_path).expanduser() if model_path is not None else None
         self._config_path = Path(config_path).expanduser() if config_path is not None else None
         self._sample_rate = sample_rate
+        self._lock = threading.Lock()
         self._voice: Any | None = None
 
     @property
@@ -99,25 +105,28 @@ class LocalOnnxTts:
         )
 
     def _ensure_loaded(self) -> Any:
-        piper_mod = self._import_piper()
-        if self._voice is None:
-            if self._model_path is None:
-                raise ValueError(
-                    "LocalOnnxTts requires an ONNX voice `model_path` "
-                    "(e.g. en_US-lessac-medium.onnx)."
+        with self._lock:
+            piper_mod = self._import_piper()
+            if self._voice is None:
+                if self._model_path is None:
+                    raise ValueError(
+                        "LocalOnnxTts requires an ONNX voice `model_path` "
+                        "(e.g. en_US-lessac-medium.onnx)."
+                    )
+                if not self._model_path.exists():
+                    raise FileNotFoundError(
+                        f"Piper ONNX voice model not found: {self._model_path}"
+                    )
+                self._voice = piper_mod.PiperVoice.load(
+                    self._model_path,
+                    config_path=self._config_path,
+                    use_cuda=False,
                 )
-            if not self._model_path.exists():
-                raise FileNotFoundError(f"Piper ONNX voice model not found: {self._model_path}")
-            self._voice = piper_mod.PiperVoice.load(
-                self._model_path,
-                config_path=self._config_path,
-                use_cuda=False,
-            )
-            cfg = getattr(self._voice, "config", None)
-            sr = getattr(cfg, "sample_rate", None)
-            if isinstance(sr, int) and sr > 0:
-                self._sample_rate = sr
-        return self._voice
+                cfg = getattr(self._voice, "config", None)
+                sr = getattr(cfg, "sample_rate", None)
+                if isinstance(sr, int) and sr > 0:
+                    self._sample_rate = sr
+            return self._voice
 
     def synthesize_stream(
         self,
@@ -556,6 +565,284 @@ class KartoffelTinyVocaTts:
                     sample_width=2,
                     text_segment=sentence if offset == 0 else "",
                 )
+
+
+@dataclass(frozen=True, slots=True)
+class TtsRouteDecision:
+    """Per-turn German/English TTS routing decision."""
+
+    language: SpokenLanguage
+    provider: TtsProvider
+    backend_name: str
+    detection_source: str
+    ambiguous: bool
+    fallback_used: bool
+    fallback_reason: str | None = None
+
+
+class BilingualTtsRouter:
+    """Per-turn German/English TTS router implementing `TtsProvider`.
+
+    Routes German replies to `de_tts` (e.g. `KartoffelTinyVocaTts`) and English replies
+    to `en_tts` (e.g. `LocalOnnxTts` with Piper ONNX), preserving each backend's native
+    PCM sample rate and falling back gracefully to `de_tts` if the English backend is
+    unavailable or fails to load.
+    """
+
+    def __init__(
+        self,
+        *,
+        de_tts: TtsProvider,
+        en_tts: TtsProvider | None = None,
+        default_language: SpokenLanguage = "de",
+        en_fallback_reason: str | None = None,
+    ) -> None:
+        self._de_tts = de_tts
+        self._en_tts = en_tts
+        self._default_language: SpokenLanguage = default_language
+        self._lock = threading.Lock()
+        self._en_fallback_reason: str | None = en_fallback_reason
+        self._en_available: bool = en_tts is not None and en_fallback_reason is None
+        self._de_preloaded: bool = False
+        self._en_preloaded: bool = False
+        self._last_language: SpokenLanguage | None = None
+        self._last_backend: str | None = None
+        self._last_sample_rate: int | None = None
+        self._last_detection_source: str | None = None
+        self._last_fallback_used: bool = False
+
+    @property
+    def de_tts(self) -> TtsProvider:
+        return self._de_tts
+
+    @property
+    def en_tts(self) -> TtsProvider | None:
+        return self._en_tts
+
+    @property
+    def en_ready(self) -> bool:
+        with self._lock:
+            return self._en_available and self._en_tts is not None
+
+    @property
+    def en_fallback_reason(self) -> str | None:
+        with self._lock:
+            return self._en_fallback_reason
+
+    @property
+    def name(self) -> str:
+        with self._lock:
+            en_name = (
+                self._en_tts.name
+                if self._en_available and self._en_tts is not None
+                else "fallback"
+            )
+        return f"bilingual({self._de_tts.name}+{en_name})"
+
+    @property
+    def sample_rate(self) -> int:
+        with self._lock:
+            if self._last_sample_rate is not None:
+                return self._last_sample_rate
+        return self._de_tts.sample_rate
+
+    def preload(self) -> None:
+        """Warm-preload both German and English engines with graceful fallback for English."""
+        de_preload = getattr(self._de_tts, "preload", None)
+        if callable(de_preload):
+            de_preload()
+        with self._lock:
+            self._de_preloaded = True
+            en_tts = self._en_tts if self._en_available else None
+
+        if en_tts is None:
+            return
+
+        en_preload = getattr(en_tts, "preload", None)
+        if callable(en_preload):
+            try:
+                en_preload()
+            except Exception as exc:
+                with self._lock:
+                    self._en_available = False
+                    self._en_preloaded = False
+                    self._en_fallback_reason = f"english TTS preload failed: {exc}"
+                return
+        with self._lock:
+            self._en_preloaded = True
+
+    def select_backend(
+        self,
+        text: str,
+        *,
+        prompt_language: LanguageCode = "auto",
+        prompt_text: str | None = None,
+    ) -> TtsRouteDecision:
+        """Classify `text` and select the active German or English TTS backend."""
+        detection = detect_spoken_language(
+            text,
+            prompt_language=prompt_language,
+            prompt_text=prompt_text,
+            default_language=self._default_language,
+        )
+        with self._lock:
+            en_available = self._en_available and self._en_tts is not None
+            en_tts = self._en_tts
+            fallback_reason = self._en_fallback_reason
+
+        if detection.language == "en":
+            if en_available and en_tts is not None:
+                return TtsRouteDecision(
+                    language="en",
+                    provider=en_tts,
+                    backend_name=en_tts.name,
+                    detection_source=detection.source,
+                    ambiguous=detection.ambiguous,
+                    fallback_used=False,
+                )
+            return TtsRouteDecision(
+                language="en",
+                provider=self._de_tts,
+                backend_name=self._de_tts.name,
+                detection_source=detection.source,
+                ambiguous=detection.ambiguous,
+                fallback_used=True,
+                fallback_reason=fallback_reason or "english TTS backend unavailable",
+            )
+
+        return TtsRouteDecision(
+            language="de",
+            provider=self._de_tts,
+            backend_name=self._de_tts.name,
+            detection_source=detection.source,
+            ambiguous=detection.ambiguous,
+            fallback_used=False,
+        )
+
+    def _record_decision(
+        self,
+        decision: TtsRouteDecision,
+        *,
+        sample_rate: int | None = None,
+    ) -> None:
+        with self._lock:
+            self._last_language = decision.language
+            self._last_backend = decision.backend_name
+            self._last_detection_source = decision.detection_source
+            self._last_fallback_used = decision.fallback_used
+            if sample_rate is not None and sample_rate > 0:
+                self._last_sample_rate = sample_rate
+
+    def synthesize_stream_for_decision(
+        self,
+        decision: TtsRouteDecision,
+        text: str,
+        *,
+        cancel_event: threading.Event | None = None,
+        on_route: Callable[[TtsRouteDecision], None] | None = None,
+    ) -> Iterator[PcmChunk]:
+        """Synthesize using `decision`, preserving native sample rates with runtime EN fallback."""
+        if cancel_event is not None and cancel_event.is_set():
+            return
+
+        active_decision = decision
+        self._record_decision(active_decision)
+        if on_route is not None:
+            on_route(active_decision)
+
+        yielded_any = False
+        try:
+            for chunk in active_decision.provider.synthesize_stream(
+                text,
+                cancel_event=cancel_event,
+            ):
+                if cancel_event is not None and cancel_event.is_set():
+                    return
+                yielded_any = True
+                self._record_decision(active_decision, sample_rate=chunk.sample_rate)
+                yield chunk
+            return
+        except Exception as exc:
+            # Only fall back to German/primary TTS if the English backend failed before yielding
+            # any audio chunk and the turn was not cancelled.
+            if (
+                yielded_any
+                or active_decision.provider is self._de_tts
+                or (cancel_event is not None and cancel_event.is_set())
+            ):
+                raise
+            reason = f"english TTS synthesis failed: {exc}"
+            with self._lock:
+                self._en_available = False
+                self._en_preloaded = False
+                self._en_fallback_reason = reason
+            active_decision = TtsRouteDecision(
+                language=active_decision.language,
+                provider=self._de_tts,
+                backend_name=self._de_tts.name,
+                detection_source=active_decision.detection_source,
+                ambiguous=active_decision.ambiguous,
+                fallback_used=True,
+                fallback_reason=reason,
+            )
+            self._record_decision(active_decision)
+            if on_route is not None:
+                on_route(active_decision)
+
+        for chunk in self._de_tts.synthesize_stream(text, cancel_event=cancel_event):
+            if cancel_event is not None and cancel_event.is_set():
+                return
+            self._record_decision(active_decision, sample_rate=chunk.sample_rate)
+            yield chunk
+
+    def synthesize_stream(
+        self,
+        text: str,
+        *,
+        cancel_event: threading.Event | None = None,
+        prompt_language: LanguageCode = "auto",
+        prompt_text: str | None = None,
+        on_route: Callable[[TtsRouteDecision], None] | None = None,
+    ) -> Iterator[PcmChunk]:
+        """Classify `text` and stream s16le mono PCM from the selected language backend."""
+        decision = self.select_backend(
+            text,
+            prompt_language=prompt_language,
+            prompt_text=prompt_text,
+        )
+        yield from self.synthesize_stream_for_decision(
+            decision,
+            text,
+            cancel_event=cancel_event,
+            on_route=on_route,
+        )
+
+    def status_snapshot(
+        self,
+        *,
+        redact: Callable[[str], str] | None = None,
+    ) -> dict[str, Any]:
+        """Return a JSON-safe, optionally redacted readiness & routing telemetry snapshot."""
+        with self._lock:
+            reason = self._en_fallback_reason
+            if reason is not None and redact is not None:
+                reason = redact(reason)
+            return {
+                "enabled": True,
+                "de_backend": self._de_tts.name,
+                "en_backend": self._en_tts.name if self._en_tts is not None else None,
+                "de_preloaded": self._de_preloaded,
+                "en_preloaded": self._en_preloaded,
+                "en_ready": bool(self._en_available and self._en_tts is not None),
+                "fallback_active": not bool(self._en_available and self._en_tts is not None),
+                "fallback_reason": reason,
+                "default_language": self._default_language,
+                "last_language": self._last_language,
+                "last_backend": self._last_backend,
+                "last_sample_rate": self._last_sample_rate,
+                "last_detection_source": self._last_detection_source,
+                "last_fallback_used": self._last_fallback_used,
+            }
 
 
 class SynthToneTts:

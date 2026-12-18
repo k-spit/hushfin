@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, cast
 
-from hushfin.interfaces import DEFAULT_KARTOFFEL_VOICE, LanguageCode
+from hushfin.interfaces import DEFAULT_KARTOFFEL_VOICE, DEFAULT_PIPER_EN_VOICE, LanguageCode
 
 DEFAULT_INPUT_NODE_PATTERN = "Logitech_H570e"
 DEFAULT_OUTPUT_NODE_PATTERN = "Logitech_H570e"
@@ -30,6 +30,15 @@ def resolve_xdg_config_home(env: Mapping[str, str] | None = None) -> Path:
     if raw:
         return Path(raw).expanduser()
     return Path.home() / ".config"
+
+
+def resolve_xdg_data_home(env: Mapping[str, str] | None = None) -> Path:
+    """Resolve XDG_DATA_HOME with standard ~/.local/share fallback."""
+    source = env if env is not None else os.environ
+    raw = source.get("XDG_DATA_HOME", "").strip()
+    if raw:
+        return Path(raw).expanduser()
+    return Path.home() / ".local" / "share"
 
 
 def resolve_xdg_state_home(env: Mapping[str, str] | None = None) -> Path:
@@ -78,6 +87,37 @@ def default_portal_paste_token_path(env: Mapping[str, str] | None = None) -> Pat
     return resolve_xdg_state_home(env) / "hushfin" / "remote-desktop-paste.json"
 
 
+def default_voices_dir(env: Mapping[str, str] | None = None) -> Path:
+    """Return the default XDG data directory for local Piper ONNX voice files."""
+    return resolve_xdg_data_home(env) / "hushfin" / "voices"
+
+
+def resolve_piper_voice_model_path(
+    voice: str,
+    *,
+    voices_dir: Path | None = None,
+    env: Mapping[str, str] | None = None,
+) -> Path:
+    """Resolve a Piper voice name (e.g. `en_US-lessac-medium`) inside the XDG voices directory."""
+    cleaned = _as_non_empty_str(voice, "tts_en_voice")
+    if cleaned.endswith(".onnx"):
+        cleaned = cleaned[:-5]
+    if (
+        not cleaned
+        or cleaned.startswith(".")
+        or "/" in cleaned
+        or "\\" in cleaned
+        or ".." in cleaned
+        or any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned)
+    ):
+        raise ValueError(
+            f"Config field 'tts_en_voice' must be a plain voice name without path separators "
+            f"(got {voice!r}); use 'tts_en_model_path' for custom file paths."
+        )
+    base_dir = voices_dir if voices_dir is not None else default_voices_dir(env)
+    return base_dir / f"{cleaned}.onnx"
+
+
 def default_control_socket_path(env: Mapping[str, str] | None = None) -> Path:
     """Return the default user-private Unix domain socket path."""
     return resolve_xdg_runtime_dir(env) / "hushfin" / "control.sock"
@@ -111,6 +151,11 @@ class HushfinConfig:
     tts_model_path: Path | None = None
     tts_voice: str = DEFAULT_KARTOFFEL_VOICE
     kartoffel_model_dir: Path | None = None
+    tts_bilingual: bool = False
+    tts_en_provider: TtsProviderName = "auto"
+    tts_en_voice: str = DEFAULT_PIPER_EN_VOICE
+    tts_en_model_path: Path | None = None
+    tts_voices_dir: Path = field(default_factory=default_voices_dir)
     audit_dir: Path = field(default_factory=default_audit_dir)
     control_socket_path: Path = field(default_factory=default_control_socket_path)
     portal_paste_token_path: Path = field(default_factory=default_portal_paste_token_path)
@@ -161,6 +206,14 @@ class HushfinConfig:
                 f"Config field 'tts_provider' must be one of {sorted(VALID_TTS_PROVIDERS)}."
             )
         _as_non_empty_str(self.tts_voice, "tts_voice")
+        _as_bool(self.tts_bilingual, "tts_bilingual")
+        if self.tts_en_provider not in VALID_TTS_PROVIDERS:
+            raise ValueError(
+                f"Config field 'tts_en_provider' must be one of {sorted(VALID_TTS_PROVIDERS)}."
+            )
+        _as_non_empty_str(self.tts_en_voice, "tts_en_voice")
+        if self.tts_en_provider in ("auto", "piper") and self.tts_en_model_path is None:
+            resolve_piper_voice_model_path(self.tts_en_voice, voices_dir=self.tts_voices_dir)
 
 
 def _as_bool(value: Any, name: str) -> bool:
@@ -214,9 +267,11 @@ def load_config(
     audit_dir = default_audit_dir(env)
     control_socket_path = default_control_socket_path(env)
     portal_paste_token_path = default_portal_paste_token_path(env)
+    tts_voices_dir = default_voices_dir(env)
 
     if not resolved_path.exists():
         return HushfinConfig(
+            tts_voices_dir=tts_voices_dir,
             audit_dir=audit_dir,
             control_socket_path=control_socket_path,
             portal_paste_token_path=portal_paste_token_path,
@@ -374,6 +429,36 @@ def load_config(
             _as_non_empty_str(section["kartoffel_model_dir"], "kartoffel_model_dir")
         ).expanduser()
 
+    tts_bilingual = (
+        _as_bool(section["tts_bilingual"], "tts_bilingual")
+        if "tts_bilingual" in section
+        else False
+    )
+
+    raw_tts_en_provider = section.get("tts_en_provider", "auto")
+    if not isinstance(raw_tts_en_provider, str) or raw_tts_en_provider not in VALID_TTS_PROVIDERS:
+        raise ValueError(
+            f"Config field 'tts_en_provider' must be one of {sorted(VALID_TTS_PROVIDERS)}."
+        )
+    tts_en_provider = cast(TtsProviderName, raw_tts_en_provider)
+
+    tts_en_voice = (
+        _as_non_empty_str(section["tts_en_voice"], "tts_en_voice")
+        if "tts_en_voice" in section
+        else DEFAULT_PIPER_EN_VOICE
+    )
+
+    tts_en_model_path: Path | None = None
+    if "tts_en_model_path" in section and section["tts_en_model_path"] is not None:
+        tts_en_model_path = Path(
+            _as_non_empty_str(section["tts_en_model_path"], "tts_en_model_path")
+        ).expanduser()
+
+    if "tts_voices_dir" in section and section["tts_voices_dir"] is not None:
+        tts_voices_dir = Path(
+            _as_non_empty_str(section["tts_voices_dir"], "tts_voices_dir")
+        ).expanduser()
+
     if "audit_dir" in section and section["audit_dir"] is not None:
         audit_dir = Path(_as_non_empty_str(section["audit_dir"], "audit_dir")).expanduser()
     if "control_socket_path" in section and section["control_socket_path"] is not None:
@@ -406,6 +491,11 @@ def load_config(
         tts_model_path=tts_model_path,
         tts_voice=tts_voice,
         kartoffel_model_dir=kartoffel_model_dir,
+        tts_bilingual=tts_bilingual,
+        tts_en_provider=tts_en_provider,
+        tts_en_voice=tts_en_voice,
+        tts_en_model_path=tts_en_model_path,
+        tts_voices_dir=tts_voices_dir,
         audit_dir=audit_dir,
         control_socket_path=control_socket_path,
         portal_paste_token_path=portal_paste_token_path,

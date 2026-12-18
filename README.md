@@ -67,9 +67,12 @@ pip install 'hushfin[cordon]'      # mcp-cordon secret redaction engine
 
 # Optional local CPU-only German neural TTS (Kartoffel-TinyVoca-v0.1, 74 German voices, 24 kHz)
 uv pip install --extra-index-url https://download.pytorch.org/whl/cpu 'hushfin[kartoffel-tts]'
+
+# Optional bilingual German + English local TTS (Kartoffel-TinyVoca + Piper ONNX)
+uv pip install --extra-index-url https://download.pytorch.org/whl/cpu 'hushfin[bilingual-tts]'
 ```
 
-> **German TTS Model Attribution:** The `[kartoffel-tts]` extra downloads [`SebastianBodza/Kartoffel-TinyVoca-v0.1`](https://huggingface.co/SebastianBodza/Kartoffel-TinyVoca-v0.1) by **Sebastian Bodza** (licensed under **CC-BY-4.0**), offering **74 German voices** at 24 kHz strictly on CPU using its bundled pure-Python German G2P frontend (`dizione`, no `espeak-ng` required). The `[local-stt]` extra includes `huggingface-hub>=0.25.0` directly for seamless `onnx-asr` model downloads.
+> **German & Bilingual TTS Attribution:** The `[kartoffel-tts]` extra downloads [`SebastianBodza/Kartoffel-TinyVoca-v0.1`](https://huggingface.co/SebastianBodza/Kartoffel-TinyVoca-v0.1) by **Sebastian Bodza** (licensed under **CC-BY-4.0**), offering **74 German voices** at 24 kHz strictly on CPU using its bundled pure-Python German G2P frontend (`dizione`, no `espeak-ng` required). For bilingual per-turn German/English TTS (`tts_bilingual = true`), English replies route to local CPU **Piper ONNX** (`[local-tts]`, e.g. `en_US-lessac-medium.onnx` at 22.05 kHz placed in `$XDG_DATA_HOME/hushfin/voices/`, with graceful fallback to the primary TTS backend if unavailable). The `[local-stt]` extra includes `huggingface-hub>=0.25.0` directly for seamless `onnx-asr` model downloads.
 
 ### Milestone 2: Warm Daemon, Toggle Modes & Wayland Dictation
 
@@ -155,7 +158,22 @@ dictate_auto_paste = false       # Opt-in: focus-pinned paste into chat composer
 dictate_paste_portal = false     # Opt-in: pre-enrolled GNOME RemoteDesktop keyboard-only Ctrl+V for native Orca chat
 duck_other_apps = false          # Opt-in: lower other apps' playback while a toggle key is active
 duck_level_percent = 15          # Integer 0 .. 90 (0 = silent but not muted)
+tts_provider = "auto"            # "auto", "synth", "piper", or "kartoffel"
+tts_voice = "m10"                # German voice ID for Kartoffel-TinyVoca (e.g. "m07", "m10")
+tts_bilingual = false            # Opt-in: per-turn DE/EN language routing for spoken replies
+tts_en_provider = "auto"         # English backend in bilingual mode: "auto", "piper", "synth", "kartoffel"
+tts_en_voice = "en_US-lessac-medium"  # Piper voice resolved under $XDG_DATA_HOME/hushfin/voices/<voice>.onnx
+# tts_en_model_path = "/path/to/en_US-lessac-medium.onnx"  # Optional explicit English ONNX voice path
 ```
+
+##### Bilingual Per-Turn German/English TTS Routing (`tts_bilingual`)
+
+Existing single-provider configs remain unchanged (`tts_bilingual = false` default). Setting `tts_bilingual = true` (or passing `--tts-bilingual` to `hushfin daemon` / `listen` / `status`) enables deterministic, zero-dependency per-turn language classification of the actual spoken reply:
+
+- **German replies** (including German sentences with English software/DevOps terms such as *GitHub*, *CI*, *Docker*, *API*, *Merge*, *Commit*, *Pull Request*) route to the German backend (e.g. `KartoffelTinyVocaTts` at `24000 Hz`).
+- **English replies** (including English sentences containing German proper nouns or place names) route to the local CPU English ONNX backend (`LocalOnnxTts` via `piper-tts`, default `en_US-lessac-medium` at `22050 Hz` under `$XDG_DATA_HOME/hushfin/voices/`).
+- **Short/ambiguous replies** (e.g. `"OK"`, `"Done"`) fall back cleanly to the turn's prompt/STT language as a tie-breaker.
+- **Warm preloading & graceful fallback:** `HushfinDaemon` preloads both engines into CPU RAM on startup; if `piper-tts` or the English `.onnx` model is missing, Hushfin stays up and falls back cleanly to the primary backend while surfacing readiness, active/last language, backend, sample rate, and fallback reason in `hushfin doctor --json`, `hushfin-ctl status --json`, and redacted `mcp-cordon` audit events. Per-backend PCM sample rates are preserved directly through `pw-play` (`media.role=Assistant`) alongside two-phase PipeWire music ducking and sub-50 ms barge-in.
 
 ##### The `Hushfin` terminal tab (bridge caller identity)
 

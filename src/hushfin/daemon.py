@@ -56,6 +56,8 @@ from hushfin.orca.bridge import (
 )
 from hushfin.security.audit import AuditLogger
 from hushfin.security.redaction import HushfinRedactor
+from hushfin.voice.lang import detect_spoken_language
+from hushfin.voice.tts import BilingualTtsRouter, TtsRouteDecision
 
 ToggleMode = Literal["nexus", "dictate"]
 
@@ -269,6 +271,13 @@ class HushfinDaemon:
         self._turns_completed: int = 0
         self._preloaded: bool = False
         self._last_error: str | None = None
+        self._active_tts_language: str | None = None
+        self._active_tts_backend: str | None = None
+        self._last_tts_language: str | None = None
+        self._last_tts_backend: str | None = None
+        self._last_tts_sample_rate: int | None = None
+        self._last_tts_detection_source: str | None = None
+        self._last_tts_fallback_used: bool = False
         self._dictate_pin_gen: int | None = None
         self._dictate_pin_result: PinResult | None = None
         self._dictate_pin_ready: threading.Event | None = None
@@ -423,11 +432,33 @@ class HushfinDaemon:
             return False
         _try_preload_stt(self._stt, self._language)
         _try_preload_tts(self._tts)
+        if isinstance(self._tts, BilingualTtsRouter):
+            fallback_reason = self._tts.en_fallback_reason
+            if fallback_reason is not None and self._audit is not None:
+                safe_reason = self._redactor.redact_text(fallback_reason).text
+                self._audit.log_event(
+                    "daemon_tts_fallback",
+                    {
+                        "phase": "preload",
+                        "de_backend": self._tts.de_tts.name,
+                        "en_backend": (
+                            self._tts.en_tts.name if self._tts.en_tts is not None else None
+                        ),
+                        "reason": safe_reason,
+                    },
+                )
         with self._lock:
             self._preloaded = True
         return True
 
     def _status_dict_unlocked(self) -> dict[str, Any]:
+        bilingual_status: dict[str, Any] = (
+            self._tts.status_snapshot(
+                redact=lambda text: self._redactor.redact_text(text).text
+            )
+            if isinstance(self._tts, BilingualTtsRouter)
+            else {"enabled": False}
+        )
         return {
             "state": self._state.value,
             "mode": self._active_mode,
@@ -449,6 +480,13 @@ class HushfinDaemon:
             "last_error": self._last_error,
             "stt_provider": self._stt.name,
             "tts_provider": self._tts.name,
+            "tts_bilingual": isinstance(self._tts, BilingualTtsRouter),
+            "tts_active_language": self._active_tts_language,
+            "tts_active_backend": self._active_tts_backend,
+            "tts_last_language": self._last_tts_language,
+            "tts_last_backend": self._last_tts_backend,
+            "tts_last_sample_rate": self._last_tts_sample_rate,
+            "tts_bilingual_status": bilingual_status,
         }
 
     def status_dict(self) -> dict[str, Any]:
@@ -771,6 +809,8 @@ class HushfinDaemon:
             self._dictate_pin_result = None
             self._dictate_pin_ready = None
             self._active_mode = None
+            self._active_tts_language = None
+            self._active_tts_backend = None
             self._state = DaemonState.IDLE
 
         if cancel_ev is not None:
@@ -940,6 +980,8 @@ class HushfinDaemon:
                 if self._turn_generation == gen:
                     self._state = DaemonState.IDLE
                     self._active_mode = None
+                    self._active_tts_language = None
+                    self._active_tts_backend = None
                     self._capture_stop_event = None
                     self._cancel_event = None
                     if self._dictate_pin_gen == gen:
@@ -1199,12 +1241,18 @@ class HushfinDaemon:
                 self._audit.log_event("daemon_nexus_turn", {"empty": True, "spoken": False})
             return
 
+        prompt_reply_lang: LanguageCode = active_lang
+        if active_lang == "auto":
+            prompt_det = detect_spoken_language(redacted_prompt, default_language="en")
+            if not prompt_det.ambiguous:
+                prompt_reply_lang = prompt_det.language
+
         route = "local_status"
         reply_text = ""
 
         if self._orca_read is not None and is_status_query(redacted_prompt):
             self._restore_ducking_for_current_turn(gen)
-            snap = self._orca_read.fetch_status_snapshot(language=active_lang)
+            snap = self._orca_read.fetch_status_snapshot(language=prompt_reply_lang)
             reply_text = snap.speech_summary
         elif self._orca_prompt_bridge and self._orca_bridge is not None:
             route = "orca_prompt_bridge"
@@ -1217,7 +1265,7 @@ class HushfinDaemon:
             try:
                 bridge_reply = self._send_bridge_prompt(
                     redacted_prompt,
-                    language=active_lang,
+                    language=prompt_reply_lang,
                     cancel_event=cancel_ev,
                     on_prompt_sent=_on_prompt_sent,
                 )
@@ -1249,7 +1297,7 @@ class HushfinDaemon:
         else:
             self._restore_ducking_for_current_turn(gen)
             route = "bridge_disabled"
-            reply_text = disabled_bridge_message(active_lang)
+            reply_text = disabled_bridge_message(prompt_reply_lang)
 
         if cancel_ev.is_set() or not self._is_current_gen(gen):
             return
@@ -1258,8 +1306,68 @@ class HushfinDaemon:
         if not safe_reply:
             return
 
+        turn_tts_language: str = prompt_reply_lang
+        turn_tts_backend: str = self._tts.name
+        turn_tts_sample_rate: int | None = None
+        turn_tts_detection_source: str = "configured"
+        turn_tts_fallback_used: bool = False
+        turn_tts_fallback_reason: str | None = None
+
         # Keep normal playback during TTS preparation until the first audible PCM chunk is ready.
-        chunks = self._tts.synthesize_stream(safe_reply, cancel_event=cancel_ev)
+        if isinstance(self._tts, BilingualTtsRouter):
+            decision = self._tts.select_backend(
+                safe_reply,
+                prompt_language=active_lang,
+                prompt_text=redacted_prompt,
+            )
+
+            def _on_tts_route(active_dec: TtsRouteDecision) -> None:
+                nonlocal turn_tts_language, turn_tts_backend, turn_tts_detection_source
+                nonlocal turn_tts_fallback_used, turn_tts_fallback_reason
+                prev_fallback = turn_tts_fallback_used
+                turn_tts_language = active_dec.language
+                turn_tts_backend = active_dec.backend_name
+                turn_tts_detection_source = active_dec.detection_source
+                turn_tts_fallback_used = active_dec.fallback_used
+                turn_tts_fallback_reason = (
+                    self._redactor.redact_text(active_dec.fallback_reason).text
+                    if active_dec.fallback_reason is not None
+                    else None
+                )
+                with self._lock:
+                    if self._turn_generation == gen:
+                        self._active_tts_language = active_dec.language
+                        self._active_tts_backend = active_dec.backend_name
+                if (
+                    active_dec.fallback_used
+                    and not prev_fallback
+                    and active_dec.fallback_reason is not None
+                    and active_dec.fallback_reason.startswith("english TTS synthesis failed:")
+                    and self._audit is not None
+                ):
+                    self._audit.log_event(
+                        "daemon_tts_fallback",
+                        {
+                            "phase": "synthesize",
+                            "language": active_dec.language,
+                            "backend": active_dec.backend_name,
+                            "reason": turn_tts_fallback_reason,
+                        },
+                    )
+
+            chunks = self._tts.synthesize_stream_for_decision(
+                decision,
+                safe_reply,
+                cancel_event=cancel_ev,
+                on_route=_on_tts_route,
+            )
+        else:
+            with self._lock:
+                if self._turn_generation == gen:
+                    self._active_tts_language = prompt_reply_lang
+                    self._active_tts_backend = self._tts.name
+            chunks = self._tts.synthesize_stream(safe_reply, cancel_event=cancel_ev)
+
         first_chunk: PcmChunk | None = None
         playback_ms = 0.0
         spoke_audio = False
@@ -1269,6 +1377,7 @@ class HushfinDaemon:
                     return
                 if candidate.data:
                     first_chunk = candidate
+                    turn_tts_sample_rate = candidate.sample_rate
                     break
 
             if cancel_ev.is_set() or not self._is_current_gen(gen):
@@ -1306,6 +1415,10 @@ class HushfinDaemon:
                 finally:
                     self._restore_ducking(gen)
         finally:
+            with self._lock:
+                if self._turn_generation == gen:
+                    self._active_tts_language = None
+                    self._active_tts_backend = None
             close_fn = getattr(chunks, "close", None)
             if callable(close_fn):
                 try:
@@ -1318,21 +1431,32 @@ class HushfinDaemon:
         with self._lock:
             if self._turn_generation == gen:
                 self._turns_completed += 1
+                if first_chunk is not None or spoke_audio:
+                    self._last_tts_language = turn_tts_language
+                    self._last_tts_backend = turn_tts_backend
+                    self._last_tts_sample_rate = turn_tts_sample_rate
+                    self._last_tts_detection_source = turn_tts_detection_source
+                    self._last_tts_fallback_used = turn_tts_fallback_used
 
         if self._audit is not None:
-            self._audit.log_event(
-                "daemon_nexus_turn",
-                {
-                    "route": route,
-                    "language": active_lang,
-                    "transcript": redacted_prompt,
-                    "response": safe_reply,
-                    "spoken": spoke_audio and not interrupted,
-                    "interrupted": interrupted,
-                    "playback_ms": round(playback_ms, 3),
-                    "keep_audio": self._keep_audio,
-                },
-            )
+            audit_payload: dict[str, Any] = {
+                "route": route,
+                "language": active_lang,
+                "tts_language": turn_tts_language,
+                "tts_backend": turn_tts_backend,
+                "tts_sample_rate": turn_tts_sample_rate,
+                "tts_detection_source": turn_tts_detection_source,
+                "tts_fallback_used": turn_tts_fallback_used,
+                "transcript": redacted_prompt,
+                "response": safe_reply,
+                "spoken": spoke_audio and not interrupted,
+                "interrupted": interrupted,
+                "playback_ms": round(playback_ms, 3),
+                "keep_audio": self._keep_audio,
+            }
+            if turn_tts_fallback_reason is not None:
+                audit_payload["tts_fallback_reason"] = turn_tts_fallback_reason
+            self._audit.log_event("daemon_nexus_turn", audit_payload)
 
     def _create_server(self) -> ControlSocketServer:
         if self._socket_path is None:

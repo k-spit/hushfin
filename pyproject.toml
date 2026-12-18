@@ -60,6 +60,9 @@ cordon = [
 voice = [
   "hushfin[local-stt,local-tts]",
 ]
+bilingual-tts = [
+  "hushfin[local-tts,kartoffel-tts]",
+]
 dev = [
   "pytest>=8.0",
   "pytest-asyncio>=0.24",

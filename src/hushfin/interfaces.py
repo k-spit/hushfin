@@ -9,7 +9,9 @@ from enum import StrEnum
 from typing import Any, Literal, Protocol, runtime_checkable
 
 LanguageCode = Literal["en", "de", "auto"]
+SpokenLanguage = Literal["en", "de"]
 DEFAULT_KARTOFFEL_VOICE = "m10"
+DEFAULT_PIPER_EN_VOICE = "en_US-lessac-medium"
 
 
 class TurnState(StrEnum):

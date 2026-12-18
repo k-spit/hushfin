@@ -31,6 +31,7 @@ from hushfin.interfaces import (
 from hushfin.orca.adapter import is_status_query
 from hushfin.security.audit import AuditLogger
 from hushfin.security.redaction import HushfinRedactor
+from hushfin.voice.tts import BilingualTtsRouter
 
 
 @dataclass(frozen=True, slots=True)
@@ -104,6 +105,7 @@ class TurnManager:
                 "last_flush_ms": self._last_flush_ms,
                 "stt_provider": self._stt.name,
                 "tts_provider": self._tts.name,
+                "tts_bilingual": isinstance(self._tts, BilingualTtsRouter),
             }
 
     def _set_state(self, new_state: TurnState) -> None:
@@ -154,6 +156,8 @@ class TurnManager:
         text: str,
         *,
         _expected_abort_gen: int | None = None,
+        prompt_language: LanguageCode = "auto",
+        prompt_text: str | None = None,
     ) -> tuple[bool, float]:
         """Synthesize and stream text through the target output node.
 
@@ -170,10 +174,18 @@ class TurnManager:
         interrupted = False
         elapsed_ms = 0.0
         try:
-            chunks = self._tts.synthesize_stream(
-                redacted,
-                cancel_event=self._tts_cancel_event,
-            )
+            if isinstance(self._tts, BilingualTtsRouter):
+                chunks = self._tts.synthesize_stream(
+                    redacted,
+                    cancel_event=self._tts_cancel_event,
+                    prompt_language=prompt_language,
+                    prompt_text=prompt_text,
+                )
+            else:
+                chunks = self._tts.synthesize_stream(
+                    redacted,
+                    cancel_event=self._tts_cancel_event,
+                )
             elapsed_ms = self._audio.play_stream(
                 chunks,
                 cancel_event=self._tts_cancel_event,
@@ -315,14 +327,18 @@ class TurnManager:
 
         spoken = False
         interrupted = False
+        attempted_speech = False
         playback_ms = 0.0
         if self._is_aborted(start_gen):
             self._set_state(TurnState.IDLE)
             interrupted = True
         elif speak_response and redacted_response:
+            attempted_speech = True
             completed, playback_ms = self.speak(
                 redacted_response,
                 _expected_abort_gen=start_gen,
+                prompt_language=active_lang,
+                prompt_text=redacted_text,
             )
             spoken = completed
             interrupted = not completed
@@ -334,21 +350,27 @@ class TurnManager:
             flush_ms = self._last_flush_ms if interrupted else None
 
         if self._audit is not None:
-            self._audit.log_event(
-                "ptt_turn",
-                {
-                    "language": transcript.language,
-                    "stt_provider": transcript.provider,
-                    "stt_model": transcript.model,
-                    "stt_latency_ms": round(transcript.latency_ms, 3),
-                    "transcript": redacted_text,
-                    "response": redacted_response,
-                    "spoken": spoken,
-                    "interrupted": interrupted,
-                    "playback_ms": round(playback_ms, 3),
-                    "keep_audio": self._keep_audio,
-                },
-            )
+            turn_payload: dict[str, Any] = {
+                "language": transcript.language,
+                "stt_provider": transcript.provider,
+                "stt_model": transcript.model,
+                "stt_latency_ms": round(transcript.latency_ms, 3),
+                "transcript": redacted_text,
+                "response": redacted_response,
+                "spoken": spoken,
+                "interrupted": interrupted,
+                "playback_ms": round(playback_ms, 3),
+                "keep_audio": self._keep_audio,
+            }
+            if attempted_speech and isinstance(self._tts, BilingualTtsRouter):
+                snap = self._tts.status_snapshot(
+                    redact=lambda text: self._redactor.redact_text(text).text
+                )
+                turn_payload["tts_language"] = snap["last_language"]
+                turn_payload["tts_backend"] = snap["last_backend"]
+                turn_payload["tts_sample_rate"] = snap["last_sample_rate"]
+                turn_payload["tts_fallback_used"] = snap["last_fallback_used"]
+            self._audit.log_event("ptt_turn", turn_payload)
 
         return TurnResult(
             transcript=transcript,
